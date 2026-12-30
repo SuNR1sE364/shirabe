@@ -1,0 +1,22 @@
+paths:
+  processed_dir: data/processed
+  sustain_dir: data/processed/sustain
+  rhythm_cache_dir: data/processed/rhythm
+  features_dir: data/features
+  checkpoints_dir: checkpoints
+
+model:
+  variant: S2
+  ref_tau: 10.0
+  echo_feat_dim: 14
+  d_model: 384
+  nhead: 6
+  dim_feedforward: 1536
+  local_enc_layers: 4
+  global_enc_layers: 2
+  dec_layers: 4
+  refine_layers: 2
+  conv_kernel: 15
+  local_attn_window: 384
+  dropout: 0.15
+  arc_only: false
