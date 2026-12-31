@@ -29,7 +29,7 @@ import torch
 import yaml
 
 from shirabe import CHECKPOINT_DIR, CONFIG_DIR, MODEL_NAME
-from shirabe.aff_parser import parse_aff_text, serialize_aff
+from shirabe.aff_parser import AffChart, parse_aff_text, serialize_aff
 from shirabe.anti_snowball import AntiSnowballConfig
 from shirabe.cleaner import clean_chart as clean_aff
 from shirabe.pattern_metrics import analyze_sustains
@@ -366,6 +366,13 @@ def compute_peak_nps(note_times_ms: np.ndarray, window_ms: float = 1000.0) -> fl
 
 
 def main(argv=None) -> dict:
+    report = generate(argv, chart_only=False)
+    assert isinstance(report, dict)
+    return report
+
+
+def generate(argv, *, chart_only: bool) -> dict | AffChart:
+    """Return original chart coordinates for editor jobs, or export a standalone review."""
     args = parse_args(argv)
     t_total0 = time.perf_counter()
 
@@ -760,6 +767,12 @@ def main(argv=None) -> dict:
         split_cross_timing=True,
         max_chart_ms=tempo_res.max_chart_ms,
     )
+
+    if chart_only:
+        if (diag.has_integrity_failure or gen_stats.get("budget_truncated_windows", 0)
+                or gen_stats["exact_bar_windows"] != gen_stats["total_windows"]):
+            raise ValueError(f"Incomplete editor decode: {gen_stats}")
+        return parse_aff_text(serialize_aff(aff_chart))
 
     clip = None
     if clip_mode:

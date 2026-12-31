@@ -54,6 +54,22 @@ hf download SuNR1sE364/Shirabe-1 rhythm.pt planner.pt placement.pt --local-dir c
 
 > **关于 Rhythm-V3**：阶段一采音模型 **Rhythm-V3** 由 [Rosemoe](https://github.com/Rosemoe) 提供。本仓库仅提供 Rhythm-V3 的推理引用入口（`src/shirabe/rhythm/` 与 `src/shirabe/rhythm_plan.py`）；推理与后续阶段均通过 `--rhythm-checkpoint` 将其作为固定前端调用。
 
+## Arcade 插件
+
+请使用较新的 aa
+
+```powershell
+shirabe-arcade --install ARCADE_PATH                # 安装或更新插件
+shirabe-arcade --weights ".\checkpoints\Shirabe-1"  # 启动推理进程
+```
+
+执行后可能需要重启 Arcade。
+
+注意事项：
+
+1. 使用方法：在底部「外置工具」选择 **Shirabe · 全曲生成** 或 **Shirabe · 片段生成** 并填写相关参数
+2. 由于插件限制，点击「执行」提交后，需要等待推进进程终端日志出现 `OK` 后再次点击「执行」写入。
+
 ## 快速开始
 
 ### 1. 生成整首谱面
