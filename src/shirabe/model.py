@@ -1,4 +1,4 @@
-"""Stage 3 dual-branch beat-aligned Encoder-Decoder Transformer for Arcaea chart generation (V3/V4/V5)."""
+"""Stage 3 dual-branch beat-aligned Encoder-Decoder Transformer for Arcaea chart generation (Shirabe)."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from torch.utils.checkpoint import checkpoint as grad_checkpoint
 
 from .audio_features import ACOUSTIC_DIM, MERT_DIM, META_DIM
 from .audio_ssm import MACRO_SUMMARY_DIM
-from .dataset import WindowVocab
+from .dataset import STRUCT_LOCAL_LAGS, WindowVocab
 from .rhythm_conditioning import DecoderLinear, EncoderContext, PlanBatch, RhythmConditioning, ScanState
 
 # 10 music-lag buckets: {0, 1, 2, 3..4, 5..8, 9..16, 17..32, 33..48, 49..64, 65+}
@@ -39,7 +39,7 @@ class ModelConfig:
     max_dec_len: int = 1024
     num_regions: int = 4    # left_ctx, target, right_ctx, pad
 
-    # Optional conditioning fields. Default values preserve legacy checkpoints.
+    # Optional R4-A / V3 / V4 fields. Default values preserve legacy checkpoints.
     rhythm_conditioned: bool = False
     ctx_left_bars: int = 2
     time_bars: int = 0
@@ -50,24 +50,38 @@ class ModelConfig:
     melody_96_dim: int = 128
 
     # Shirabe-1 whole-song architecture switches (all False by default for V3/V4 compatibility)
-    whole_song_v5: bool = False
-    v5_enable_global_enc: bool = False
-    v5_enable_ssm_bias: bool = False
-    v5_enable_mirror_value: bool = False
-    v5_rope_theta_enc: float = 10000.0
-    v5_rope_theta_dec: float = 50000.0
-    v5_enc_window_frames: int = 384      # 16 bars * 24 fpb
-    v5_global_enc_layers: int = 2
-    v5_global_max_full_bars: int = 180   # >180 bars auto-switches 4 fpb global layers to W_4=512 window
-    v5_global_window_frames: int = 512   # 128 bars * 4 fpb
-    v5_cross_window_bars: int = 8        # +/-8 bars (17 bars = 408 enc_24 frames)
-    v5_mirror_bottleneck: int = 128
-    v5_mirror_start_layer: int = 2       # Decoder layers 2..5 (0-indexed)
-    v5_echo_min_sim: float = 0.05        # Sharpened s_max activation floor for ECHO-DUAL
-    v5_echo_min_lag_bars: int = 2        # Min bar distance (b_q - b_k) for Pre-RoPE Past-Echo branch
-    v5_kv_max_ctx_tokens: int = 6144
-    v5_kv_target_keep: int = 4608
-    v5_kv_keep_recent_bars: int = 32
+    whole_song: bool = False
+    enable_global_enc: bool = False
+    enable_ssm_bias: bool = False
+    enable_mirror_value: bool = False
+    rope_theta_enc: float = 10000.0
+    rope_theta_dec: float = 50000.0
+    enc_window_frames: int = 384      # 16 bars * 24 fpb
+    global_enc_layers: int = 2
+    global_max_full_bars: int = 180   # >180 bars auto-switches 4 fpb global layers to W_4=512 window
+    global_window_frames: int = 512   # 128 bars * 4 fpb
+    cross_window_bars: int = 8        # +/-8 bars (17 bars = 408 enc_24 frames)
+    mirror_bottleneck: int = 128
+    mirror_start_layer: int = 2       # Decoder layers 2..5 (0-indexed)
+    enable_struct_tokens: bool = False
+    enable_local_echo: bool = False
+    local_echo_lags: tuple[int, ...] = STRUCT_LOCAL_LAGS
+    local_echo_pos_tol: int = 6
+    echo_min_sim: float = 0.05        # Sharpened s_max activation floor for ECHO-DUAL (0.05=Phase1; 0.25-0.30=Phase3)
+    echo_min_lag_bars: int = 2        # Min bar distance (b_q - b_k) for Pre-RoPE Past-Echo branch (2=legacy; 16=cross-section only)
+    kv_max_ctx_tokens: int = 6144
+    kv_target_keep: int = 4608
+    kv_keep_recent_bars: int = 32
+    enable_struct_head: bool = False
+
+    def __post_init__(self) -> None:
+        if type(self.enable_struct_head) is not bool:
+            raise ValueError("enable_struct_head must be a boolean")
+        if self.enable_struct_head:
+            if not (self.enable_struct_tokens and self.enable_ssm_bias):
+                raise ValueError("STRUCT head requires STRUCT tokens and SSM bias")
+            if type(self.echo_min_lag_bars) is not int or self.echo_min_lag_bars < 1:
+                raise ValueError("STRUCT head requires a positive echo_min_lag_bars")
 
     def resolve_soft_hints(self, override: bool | None) -> bool:
         enabled = self.enable_soft_hints if override is None else override
@@ -75,10 +89,21 @@ class ModelConfig:
             raise ValueError("Soft hints require a V3 checkpoint")
         if self.sustain_conditioned and not self.rhythm_conditioned:
             raise ValueError("V4 sustain_conditioned requires rhythm_conditioned=True")
-        if self.whole_song_v5 and not (self.rhythm_conditioned and self.sustain_conditioned):
-            raise ValueError("Shirabe-1 whole_song_v5 requires rhythm_conditioned=True and sustain_conditioned=True")
-        if (self.v5_enable_global_enc or self.v5_enable_ssm_bias or self.v5_enable_mirror_value) and not self.whole_song_v5:
-            raise ValueError("V5 sub-module flags require whole_song_v5=True")
+        if self.whole_song and not (self.rhythm_conditioned and self.sustain_conditioned):
+            raise ValueError("Shirabe-1 whole_song requires rhythm_conditioned=True and sustain_conditioned=True")
+        if self.enable_struct_tokens:
+            if not self.whole_song or not self.rhythm_conditioned:
+                raise ValueError("STRUCT requires whole-song rhythm conditioning")
+            WindowVocab.for_model_config(self)
+        if self.enable_local_echo:
+            if not self.enable_struct_tokens or not self.enable_mirror_value:
+                raise ValueError("Local Echo requires STRUCT and mirror values")
+            if not self.local_echo_lags or not set(self.local_echo_lags) <= set(STRUCT_LOCAL_LAGS):
+                raise ValueError("Invalid local Echo lags")
+            if self.local_echo_pos_tol < 0:
+                raise ValueError("Invalid local Echo position tolerance")
+        if (self.enable_global_enc or self.enable_ssm_bias or self.enable_mirror_value) and not self.whole_song:
+            raise ValueError("Whole-song sub-module flags require whole_song=True")
         return enabled
 
     def to_dict(self) -> dict[str, Any]:
@@ -86,8 +111,40 @@ class ModelConfig:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ModelConfig":
-        valid = {f for f in cls.__dataclass_fields__}
-        return cls(**{k: v for k, v in data.items() if k in valid})
+        legacy_map = {
+            "whole_song_v5": "whole_song",
+            "v5_enable_global_enc": "enable_global_enc",
+            "v5_enable_ssm_bias": "enable_ssm_bias",
+            "v5_enable_mirror_value": "enable_mirror_value",
+            "v5_rope_theta_enc": "rope_theta_enc",
+            "v5_rope_theta_dec": "rope_theta_dec",
+            "v5_enc_window_frames": "enc_window_frames",
+            "v5_global_enc_layers": "global_enc_layers",
+            "v5_global_max_full_bars": "global_max_full_bars",
+            "v5_global_window_frames": "global_window_frames",
+            "v5_cross_window_bars": "cross_window_bars",
+            "v5_mirror_bottleneck": "mirror_bottleneck",
+            "v5_mirror_start_layer": "mirror_start_layer",
+            "v5_echo_min_sim": "echo_min_sim",
+            "v5_echo_min_lag_bars": "echo_min_lag_bars",
+            "v5_kv_max_ctx_tokens": "kv_max_ctx_tokens",
+            "v5_kv_target_keep": "kv_target_keep",
+            "v5_kv_keep_recent_bars": "kv_keep_recent_bars",
+            "v5_1_enable_struct_tokens": "enable_struct_tokens",
+            "v5_1_enable_struct_head": "enable_struct_head",
+            "v5_1_enable_local_echo": "enable_local_echo",
+            "v5_1_local_echo_lags": "local_echo_lags",
+            "v5_1_local_echo_pos_tol": "local_echo_pos_tol",
+        }
+        valid = set(cls.__dataclass_fields__)
+        normalized: dict[str, Any] = {}
+        for k, v in data.items():
+            mapped = legacy_map.get(k, k)
+            if mapped in valid and (mapped not in normalized or k == mapped):
+                normalized[mapped] = v
+        if "local_echo_lags" in normalized and isinstance(normalized["local_echo_lags"], list):
+            normalized["local_echo_lags"] = tuple(int(x) for x in normalized["local_echo_lags"])
+        return cls(**normalized)
 
 
 def _build_sinusoidal_pe(max_len: int, d_model: int) -> torch.Tensor:
@@ -178,7 +235,7 @@ class DualBranchAudioFrontend(nn.Module):
         if half_d * 2 != cfg.d_model:
             raise ValueError(f"d_model must be even, got {cfg.d_model}")
 
-        self.use_pos_enc = not bool(cfg.whole_song_v5)
+        self.use_pos_enc = not bool(cfg.whole_song)
         in_a = cfg.acoustic_dim + cfg.meta_dim
         self.norm_a = nn.LayerNorm(in_a)
         self.proj_a = nn.Linear(in_a, half_d)
@@ -279,7 +336,7 @@ class PreLNEncoderLayer(nn.Module):
 
 
 class ShiftedWindowRoPEEncoderLayer(nn.Module):
-    """V5 24-fpb bidirectional encoder layer: non-wrapping Shifted-Window Attention + RoPE.
+    """Whole-song 24-fpb bidirectional encoder layer: non-wrapping Shifted-Window Attention + RoPE.
 
     Parameter names match `PreLNEncoderLayer` 1:1 for seamless warm-start from V4 checkpoints.
     """
@@ -368,7 +425,7 @@ class ShiftedWindowRoPEEncoderLayer(nn.Module):
 
 
 class Global4fpbRoPEEncoderLayer(nn.Module):
-    """V5 4-fpb global bidirectional encoder layer with RoPE and zero-init bidirectional S1 bias.
+    """Whole-song 4-fpb global bidirectional encoder layer with RoPE and zero-init bidirectional S1 bias.
 
     Automatically switches to non-wrapping Shifted-Window (`W_4=512` = 128 bars) when `B_bars > max_full_bars`.
     """
@@ -611,7 +668,7 @@ class PreLNDecoderLayer(nn.Module):
         return x, new_self_kv, new_cross_kv
 
 
-class V5DecoderLayer(nn.Module):
+class WholeSongDecoderLayer(nn.Module):
     """Shirabe-1 causal decoder layer with RoPE, fast zero-atomic Audio-SSM/Lag/Pos bias,
     Mirror-View Value (Layer 2-5), and multi-scale +/-8b enc_24 + global enc_1 Cross-Attention.
     """
@@ -631,6 +688,9 @@ class V5DecoderLayer(nn.Module):
         mirror_bottleneck: int = 128,
         echo_min_sim: float = 0.05,
         echo_min_lag_bars: int = 2,
+        struct_routing: bool = False,
+        local_lags: tuple[int, ...] = (),
+        local_pos_tol: int = 6,
     ):
         super().__init__()
         if d_model % nhead != 0:
@@ -650,6 +710,9 @@ class V5DecoderLayer(nn.Module):
         self.enable_mirror_value = bool(enable_mirror_value)
         self.echo_min_sim = float(echo_min_sim)
         self.echo_min_lag_bars = int(echo_min_lag_bars)
+        self.struct_routing = struct_routing
+        self.local_lags = local_lags
+        self.local_pos_tol = local_pos_tol
 
         # Core Transformer weights (names match PreLNDecoderLayer 1:1)
         self.norm1 = nn.LayerNorm(d_model)
@@ -704,7 +767,7 @@ class V5DecoderLayer(nn.Module):
         # through context-gated, strictly zero-init residual gates (alpha_dir, alpha_mir).
         if self.enable_mirror_value:
             if not self.enable_ssm_bias:
-                raise ValueError("V5DecoderLayer enable_mirror_value=True requires enable_ssm_bias=True")
+                raise ValueError("WholeSongDecoderLayer enable_mirror_value=True requires enable_ssm_bias=True")
             self.echo_head_dim = 16
             echo_qk_dim = nhead * self.echo_head_dim
             self.mir_ln = nn.LayerNorm(d_model)
@@ -717,6 +780,13 @@ class V5DecoderLayer(nn.Module):
             self.echo_gate_proj = DecoderLinear(d_model, 2 * nhead)
             self.alpha_dir = nn.Parameter(torch.zeros(nhead))
             self.alpha_mir = nn.Parameter(torch.zeros(nhead))
+            if local_lags:
+                self.echo_loc_q = DecoderLinear(d_model, echo_qk_dim, bias=False)
+                self.echo_loc_k = DecoderLinear(d_model, echo_qk_dim, bias=False)
+                self.echo_loc_pos_scale = nn.Parameter(torch.tensor([[3.0], [1.0], [0.5]]).repeat(1, nhead))
+                self.echo_loc_gate_proj = DecoderLinear(d_model, 2 * nhead)
+                self.alpha_loc_dir = nn.Parameter(torch.zeros(nhead))
+                self.alpha_loc_mir = nn.Parameter(torch.zeros(nhead))
         else:
             self.echo_head_dim = 0
             self.mir_ln = None
@@ -730,8 +800,59 @@ class V5DecoderLayer(nn.Module):
             self.alpha_dir = None
             self.alpha_mir = None
 
-    def zero_init_v5_gates(self) -> None:
-        """Strictly zero-initialize V5 residual output gates & main attention biases.
+    def _echo_sources(self, scores, past_lag):
+        if self.struct_routing:
+            valid = (scores >= self.echo_min_sim) & (scores > 0)
+        else:
+            valid = scores > self.echo_min_sim
+        return past_lag.unsqueeze(0) & valid
+
+    def _local_echo(self, h, values, qb, qp, kb, kp, struct, pos_table, sim,
+                    key_buffer, cache_pos, cache_index, mask, disable_mirror, disabled):
+        batch, length, _ = h.shape
+        q = self.echo_loc_q(h).view(batch, length, self.nhead, 16).transpose(1, 2)
+        k = self.echo_loc_k(h).view(batch, length, self.nhead, 16).transpose(1, 2)
+        if cache_pos is not None:
+            if key_buffer is None:
+                raise ValueError("Missing local Echo K cache")
+            _write_cache(key_buffer, k, cache_pos, cache_index)
+            k = key_buffer[:, :, :cache_pos + length]
+        if disabled:
+            return 0.0
+        delta = qb.unsqueeze(-1) - kb.unsqueeze(1)
+        allowed = torch.zeros_like(delta, dtype=torch.bool)
+        for lag in self.local_lags:
+            index = STRUCT_LOCAL_LAGS.index(lag) + 1
+            allowed |= (delta == lag) & ((struct == index) | (struct == 6)).unsqueeze(-1)
+        source_valid = sim.diagonal(dim1=1, dim2=2).gather(1, kb.clamp_min(0)) > 0
+        allowed &= ((kb >= 0) & source_valid & (kp >= 0)).unsqueeze(1)
+        allowed &= (qp >= 0).unsqueeze(-1) & ((qp.unsqueeze(-1) - kp.unsqueeze(1)).abs() <= self.local_pos_tol)
+        if mask is not None and mask.dtype == torch.bool:
+            allowed &= mask if mask.ndim == 2 else mask[:, 0]
+        has_valid = allowed.any(-1, keepdim=True).unsqueeze(1)
+        table = torch.einsum("kij,kh->hij", pos_table.to(q.dtype), self.echo_loc_pos_scale.to(q.dtype))
+        if length == 1:
+            bias = table[:, qp.clamp(0, 95).unsqueeze(-1), kp.clamp(0, 95).unsqueeze(1)].permute(1, 0, 2, 3)
+        else:
+            dt = q.dtype
+            pos_oh_q = F.one_hot(qp.clamp(0, 95), 96).to(dt)
+            pos_oh_k_t = F.one_hot(kp.clamp(0, 95), 96).to(dt).transpose(1, 2)
+            bias = torch.matmul(pos_oh_q.unsqueeze(1), torch.matmul(table.unsqueeze(0), pos_oh_k_t.unsqueeze(1)))
+        bias.masked_fill_(~allowed.unsqueeze(1), float("-inf"))
+        bias.masked_fill_(~has_valid, 0.0)
+        result = F.scaled_dot_product_attention(q, k, values, attn_mask=bias,
+                                                dropout_p=self.dropout_p if self.training else 0.0)
+        del bias
+        direct, mirror = result.split(self.head_dim, dim=-1)
+        gates = torch.sigmoid(self.echo_loc_gate_proj(h).view(batch, length, 2, self.nhead))
+        weights = gates.permute(0, 3, 1, 2).to(q.dtype)
+        out = direct * weights[..., :1] * self.alpha_loc_dir.tanh().to(q.dtype)[None, :, None, None]
+        if not disable_mirror:
+            out = out + mirror * weights[..., 1:] * self.alpha_loc_mir.tanh().to(q.dtype)[None, :, None, None]
+        return out * has_valid
+
+    def zero_init_whole_song_gates(self) -> None:
+        """Strictly zero-initialize Whole-song residual output gates & main attention biases.
 
         For the Decoupled Past-Echo Dual-View branch, `alpha_dir`, `alpha_mir`, and `echo_gate_proj`
         are strictly zero-initialized (preserving exact Step-0 zero perturbation), while `echo_ssm_proj`
@@ -884,7 +1005,7 @@ class V5DecoderLayer(nn.Module):
             bars = torch.arange(B_bars, device=device)
             past_lag = bars[None, :] <= (bars[:, None] - self.echo_min_lag_bars)  # (B_bars, B_bars)
             s_max_bar = ssm_3ch.max(dim=-1).values.to(dtype)  # exact upper-bound of S1/lead4/trail4
-            echo_valid_bar = past_lag.unsqueeze(0) & (s_max_bar > self.echo_min_sim)
+            echo_valid_bar = self._echo_sources(s_max_bar, past_lag)
             echo_s_best_bar = torch.where(echo_valid_bar, s_max_bar, torch.zeros_like(s_max_bar)).max(dim=-1).values.contiguous()
             ssm_echo = ssm_3ch.to(dtype) * echo_valid_bar.unsqueeze(-1).to(dtype)
             echo_bar_tbl = self.echo_ssm_proj(ssm_echo).permute(0, 3, 1, 2).contiguous()
@@ -1101,7 +1222,7 @@ class V5DecoderLayer(nn.Module):
                     out[neg_rows] = o_neg
             return out
 
-        # Path 1: Short audio window (<= 32 bars, e.g., 20-bar window = 480 frames)
+        # Path 1: Short audio window (<= 32 bars, e.g., Step 1a 20-bar window = 480 frames)
         if B_bars <= 32:
             k_bars = torch.arange(B_bars, device=device)
             is_pref = q_bars < 0
@@ -1296,6 +1417,7 @@ class V5DecoderLayer(nn.Module):
         *,
         e_mir: torch.Tensor | None = None,
         disable_mirror_value: bool = False,
+        disable_local_echo: bool = False,
         enc_keep_mask: torch.Tensor | None = None,
         enc_pad_bars: torch.Tensor | None = None,
         self_attn_mask: torch.Tensor | None = None,
@@ -1320,6 +1442,8 @@ class V5DecoderLayer(nn.Module):
         past_cross_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
         k_raw_buf: torch.Tensor | None = None,
         k_echo_buf: torch.Tensor | None = None,
+        k_echo_loc_buf: torch.Tensor | None = None,
+        cur_struct: torch.Tensor | None = None,
         v_mir_buf: torch.Tensor | None = None,
         v_both_buf: torch.Tensor | None = None,
         use_cache: bool = False,
@@ -1437,7 +1561,7 @@ class V5DecoderLayer(nn.Module):
                 v_mir_attn = v_mir_buf[:, :, :end_pos, :]
             else:
                 if past_self_kv is not None:
-                    raise RuntimeError("Dynamic (non-static) KV cache not supported with V5 Past-Echo branch; use allocate_static_kv_cache")
+                    raise RuntimeError("Dynamic (non-static) KV cache not supported with Whole-song Past-Echo branch; use allocate_static_kv_cache")
                 k_e_attn = k_e
                 v_mir_attn = v_mir_cur
 
@@ -1454,7 +1578,7 @@ class V5DecoderLayer(nn.Module):
                 bars = torch.arange(B_bars, device=x.device)
                 past_lag = bars[None, :] <= (bars[:, None] - self.echo_min_lag_bars)
                 s_max_bar = ssm_3ch.max(dim=-1).values.to(dt)
-                echo_valid_bar = past_lag.unsqueeze(0) & (s_max_bar > self.echo_min_sim)
+                echo_valid_bar = self._echo_sources(s_max_bar, past_lag)
                 echo_s_best_bar = torch.where(echo_valid_bar, s_max_bar, torch.zeros_like(s_max_bar)).max(dim=-1).values
                 ssm_echo = ssm_3ch.to(dt) * echo_valid_bar.unsqueeze(-1).to(dt)
                 echo_bar_tbl = self.echo_ssm_proj(ssm_echo).permute(0, 3, 1, 2).contiguous()
@@ -1490,7 +1614,7 @@ class V5DecoderLayer(nn.Module):
                     bars = torch.arange(B_bars, device=x.device)
                     past_lag = bars[None, :] <= (bars[:, None] - self.echo_min_lag_bars)
                     s_max_bar = ssm_3ch.max(dim=-1).values.to(dt)
-                    echo_valid_bar = past_lag.unsqueeze(0) & (s_max_bar > self.echo_min_sim)
+                    echo_valid_bar = self._echo_sources(s_max_bar, past_lag)
                     echo_s_best_bar = torch.where(echo_valid_bar, s_max_bar, torch.zeros_like(s_max_bar)).max(dim=-1).values
                     ssm_echo = ssm_3ch.to(dt) * echo_valid_bar.unsqueeze(-1).to(dt)
                     echo_bar_tbl = self.echo_ssm_proj(ssm_echo).permute(0, 3, 1, 2).contiguous()
@@ -1550,6 +1674,10 @@ class V5DecoderLayer(nn.Module):
                     sm = self_attn_mask[None, :, :] if self_attn_mask.ndim == 2 else self_attn_mask[:, 0, :, :]
                     valid_tok = valid_tok & sm
 
+            if self.struct_routing:
+                if cur_struct is None:
+                    raise ValueError("Missing STRUCT routing state")
+                valid_tok = valid_tok & (cur_struct >= 5).unsqueeze(-1)
             has_any = valid_tok.any(dim=-1, keepdim=True).unsqueeze(1)  # (B, 1, T, 1)
             echo_bias.masked_fill_(~valid_tok.unsqueeze(1), float("-inf"))
             echo_bias.masked_fill_(~has_any, 0.0)
@@ -1558,6 +1686,14 @@ class V5DecoderLayer(nn.Module):
                 v_both = v_both_buf[:, :, : cache_pos + T, :]
             else:
                 v_both = torch.cat((v_attn, v_mir_attn), dim=-1)
+            if self.local_lags:
+                kb = q_bars if k_bars_all is None else k_bars_all
+                kp = q_pos if k_pos_all is None else k_pos_all
+                ao = ao + self._local_echo(
+                    h, v_both, q_bars, q_pos, kb, kp, cur_struct, pos_3tbl, s_max_src,
+                    k_echo_loc_buf, cache_pos, cache_index, self_attn_mask, disable_mirror_value,
+                    disable_local_echo,
+                )
             o_both = F.scaled_dot_product_attention(
                 q_e,
                 k_e_attn,
@@ -1620,7 +1756,7 @@ TimeState = tuple[torch.Tensor, torch.Tensor]
 
 
 class DecoderCache(list[LayerKV]):
-    """Keep time & V5 pre-RoPE eviction buffers local to this generation, never on the shared model."""
+    """Keep time & whole-song pre-RoPE eviction buffers local to this generation, never on the shared model."""
     time_state: TimeState | ScanState | None = None
     context: EncoderContext | None = None
     length: int = 0
@@ -1629,10 +1765,12 @@ class DecoderCache(list[LayerKV]):
     tok_pos_buf: torch.Tensor | None = None
     k_raw_bufs: list[torch.Tensor | None] | None = None
     k_echo_bufs: list[torch.Tensor | None] | None = None
+    k_echo_loc_bufs: list[torch.Tensor | None] | None = None
+    cur_struct: torch.Tensor | None = None
     v_mir_bufs: list[torch.Tensor | None] | None = None
     v_both_bufs: list[torch.Tensor | None] | None = None
-    v5_layer_caches: list[dict[str, torch.Tensor | None]] | None = None
-    v5_s_past_bar: torch.Tensor | None = None
+    ws_layer_caches: list[dict[str, torch.Tensor | None]] | None = None
+    ws_s_past_bar: torch.Tensor | None = None
     eviction_count: int = 0
 
 
@@ -1643,7 +1781,7 @@ class DecoderTime(nn.Module):
         super().__init__()
         self.bar_id, self.first_pos = cfg.time_bar_id, cfg.time_pos_start
         if not (0 <= self.bar_id < cfg.vocab_size and 0 <= self.first_pos <= cfg.vocab_size - 96):
-            raise ValueError("The model requires BAR and POS vocabulary IDs")
+            raise ValueError("R4-A requires BAR and POS vocabulary IDs")
         self.num_bars = cfg.time_bars
 
         def table(size: int) -> nn.Embedding:
@@ -1652,6 +1790,21 @@ class DecoderTime(nn.Module):
         self.bar = table(cfg.time_bars + 2)
         self.tick = table(97)
         self.validity = table(3)
+
+    @staticmethod
+    def scan_struct(ids, segments, bar_id, previous=None):
+        target = segments == 1
+        index = ids - 350
+        emitted = target & (index >= 0) & (index < 7)
+        reset = target & (ids == bar_id)
+        if previous is None:
+            previous = torch.full_like(ids[:, :1], -1)
+        values = torch.where(emitted, index, -1)
+        if ids.size(1) == 1:
+            return torch.where(emitted | reset, values, previous)
+        offsets = torch.arange(1, ids.size(1) + 1, device=ids.device)
+        last = torch.where(emitted | reset, offsets, 0).cummax(1).values
+        return torch.cat((previous, values), dim=1).gather(1, last)
 
     def coordinates(self, ids: torch.Tensor, segments: torch.Tensor,
                     previous: TimeState | None = None) -> TimeState:
@@ -1694,7 +1847,7 @@ class ShirabeModel(nn.Module):
         self.enc_gradient_checkpointing: bool = False
 
         self.tok_emb = nn.Embedding(cfg.vocab_size, cfg.d_model, padding_idx=cfg.pad_id)
-        if not cfg.whole_song_v5:
+        if not cfg.whole_song:
             self.dec_pos_emb = nn.Embedding(cfg.max_dec_len, cfg.d_model)
         else:
             self.dec_pos_emb = None
@@ -1703,7 +1856,7 @@ class ShirabeModel(nn.Module):
 
         self.audio_frontend = DualBranchAudioFrontend(cfg)
 
-        if cfg.whole_song_v5:
+        if cfg.whole_song:
             self.enc_layers = nn.ModuleList(
                 [
                     ShiftedWindowRoPEEncoderLayer(
@@ -1711,14 +1864,14 @@ class ShirabeModel(nn.Module):
                         cfg.nhead,
                         cfg.dim_feedforward,
                         cfg.dropout,
-                        window_size=cfg.v5_enc_window_frames,
-                        shift_size=(0 if i % 2 == 0 else cfg.v5_enc_window_frames // 2),
-                        rope_theta=cfg.v5_rope_theta_enc,
+                        window_size=cfg.enc_window_frames,
+                        shift_size=(0 if i % 2 == 0 else cfg.enc_window_frames // 2),
+                        rope_theta=cfg.rope_theta_enc,
                     )
                     for i in range(cfg.enc_layers)
                 ]
             )
-            if cfg.v5_enable_global_enc:
+            if cfg.enable_global_enc:
                 self.macro_summary_proj = nn.Linear(MACRO_SUMMARY_DIM, cfg.d_model, bias=False)
                 self.down_24_to_4 = nn.Conv1d(cfg.d_model, cfg.d_model, kernel_size=6, stride=6)
                 self.global_enc_layers = nn.ModuleList(
@@ -1728,12 +1881,12 @@ class ShirabeModel(nn.Module):
                             cfg.nhead,
                             cfg.dim_feedforward,
                             cfg.dropout,
-                            rope_theta=cfg.v5_rope_theta_enc,
-                            max_full_bars=cfg.v5_global_max_full_bars,
-                            window_frames=cfg.v5_global_window_frames,
-                            shift_frames=(0 if i % 2 == 0 else cfg.v5_global_window_frames // 2),
+                            rope_theta=cfg.rope_theta_enc,
+                            max_full_bars=cfg.global_max_full_bars,
+                            window_frames=cfg.global_window_frames,
+                            shift_frames=(0 if i % 2 == 0 else cfg.global_window_frames // 2),
                         )
-                        for i in range(cfg.v5_global_enc_layers)
+                        for i in range(cfg.global_enc_layers)
                     ]
                 )
                 self.up_4_to_24 = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
@@ -1749,24 +1902,29 @@ class ShirabeModel(nn.Module):
 
             self.dec_layers = nn.ModuleList(
                 [
-                    V5DecoderLayer(
+                    WholeSongDecoderLayer(
                         cfg.d_model,
                         cfg.nhead,
                         cfg.dim_feedforward,
                         cfg.dropout,
-                        rope_theta=cfg.v5_rope_theta_dec,
-                        cross_window_bars=cfg.v5_cross_window_bars,
-                        enable_global_cross=cfg.v5_enable_global_enc,
-                        enable_ssm_bias=cfg.v5_enable_ssm_bias,
-                        enable_mirror_value=(cfg.v5_enable_mirror_value and i >= cfg.v5_mirror_start_layer),
-                        mirror_bottleneck=cfg.v5_mirror_bottleneck,
-                        echo_min_sim=cfg.v5_echo_min_sim,
-                        echo_min_lag_bars=cfg.v5_echo_min_lag_bars,
+                        rope_theta=cfg.rope_theta_dec,
+                        cross_window_bars=cfg.cross_window_bars,
+                        enable_global_cross=cfg.enable_global_enc,
+                        enable_ssm_bias=cfg.enable_ssm_bias,
+                        enable_mirror_value=(cfg.enable_mirror_value and i >= cfg.mirror_start_layer),
+                        mirror_bottleneck=cfg.mirror_bottleneck,
+                        echo_min_sim=cfg.echo_min_sim,
+                        echo_min_lag_bars=cfg.echo_min_lag_bars,
+                        struct_routing=cfg.enable_struct_tokens,
+                        local_lags=cfg.local_echo_lags if cfg.enable_local_echo else (),
+                        local_pos_tol=cfg.local_echo_pos_tol,
                     )
                     for i in range(cfg.dec_layers)
                 ]
             )
-            self.register_buffer("mirror_tok_lut", build_mirror_tok_lut(), persistent=False)
+            vocab = WindowVocab.for_model_config(cfg)
+            self.struct_bar_id = vocab.bar_id
+            self.register_buffer("mirror_tok_lut", build_mirror_tok_lut(vocab), persistent=False)
             self.register_buffer("pos_3tbl", _build_pos_3tbl(), persistent=False)
         else:
             self.enc_layers = nn.ModuleList(
@@ -1807,6 +1965,19 @@ class ShirabeModel(nn.Module):
             else None
         )
 
+        self.struct_norm = self.struct_head = None
+        if cfg.enable_struct_head:
+            self.struct_norm = nn.LayerNorm(cfg.d_model)
+            self.struct_head = nn.Sequential(
+                DecoderLinear(cfg.d_model + 22, cfg.d_model // 2),
+                nn.GELU(),
+                DecoderLinear(cfg.d_model // 2, 7),
+            )
+            nn.init.xavier_normal_(self.struct_head[0].weight)
+            nn.init.zeros_(self.struct_head[0].bias)
+            nn.init.zeros_(self.struct_head[2].weight)
+            nn.init.zeros_(self.struct_head[2].bias)
+
     def _init_weights(self) -> None:
         enc_scale = 1.0 / math.sqrt(max(1, 2 * self.cfg.enc_layers))
         dec_scale = 1.0 / math.sqrt(max(1, 3 * self.cfg.dec_layers))
@@ -1843,8 +2014,13 @@ class ShirabeModel(nn.Module):
             nn.init.normal_(layer.self_out.weight, mean=0.0, std=0.02 * dec_scale)
             nn.init.normal_(layer.cross_out.weight, mean=0.0, std=0.02 * dec_scale)
             nn.init.normal_(layer.fc2.weight, mean=0.0, std=0.02 * dec_scale)
-            if isinstance(layer, V5DecoderLayer):
-                layer.zero_init_v5_gates()
+            if isinstance(layer, WholeSongDecoderLayer):
+                layer.zero_init_whole_song_gates()
+                if layer.enable_mirror_value and layer.local_lags:
+                    nn.init.zeros_(layer.echo_loc_gate_proj.weight)
+                    nn.init.zeros_(layer.echo_loc_gate_proj.bias)
+                    nn.init.xavier_normal_(layer.echo_loc_q.weight)
+                    nn.init.xavier_normal_(layer.echo_loc_k.weight)
                 if layer.mir_down is not None and layer.mir_up is not None:
                     nn.init.kaiming_normal_(layer.mir_down.weight, nonlinearity="relu")
                     nn.init.xavier_normal_(layer.mir_up.weight, gain=1.0)
@@ -1852,7 +2028,7 @@ class ShirabeModel(nn.Module):
                     nn.init.xavier_normal_(layer.echo_q.weight, gain=1.0)
                     nn.init.xavier_normal_(layer.echo_k.weight, gain=1.0)
 
-        # Re-enforce zero-init on V5 encoder macro summary & global up-projection
+        # Re-enforce zero-init on Whole-song encoder macro summary & global up-projection
         if self.macro_summary_proj is not None:
             nn.init.zeros_(self.macro_summary_proj.weight)
         if self.up_4_to_24 is not None:
@@ -1940,23 +2116,107 @@ class ShirabeModel(nn.Module):
         self.load_state_dict(state, strict=True)
         return {"source": "v4_checkpoint", "v4_modules": "loaded"}
 
-    def load_v4_into_v5(self, checkpoint: dict[str, Any], vocab_tokens: list[str]) -> dict[str, Any]:
+    def load_state_dict(self, state_dict, strict=True, assign=False):
+        if self.cfg.enable_struct_tokens:
+            if not strict or assign:
+                raise ValueError("v1.1 requires strict loading with weight tying")
+            if "tok_emb.weight" not in state_dict or "lm_head.weight" not in state_dict or not torch.equal(
+                state_dict["tok_emb.weight"], state_dict["lm_head.weight"]
+            ):
+                raise ValueError("Embedding and LM head mismatch")
+        try:
+            return super().load_state_dict(state_dict, strict=strict, assign=assign)
+        except RuntimeError as exc:
+            if not self.cfg.enable_struct_tokens:
+                raise
+            raise ValueError(str(exc)) from exc
+
+    def load_v1_into_v1_1(self, checkpoint: dict[str, Any], vocab_tokens: list[str]) -> dict[str, Any]:
+        vocab = WindowVocab.for_model_config(self.cfg)
+        if not vocab.has_struct_tokens or not isinstance(vocab_tokens, (list, tuple)) or vocab.id_to_token != list(vocab_tokens):
+            raise ValueError("v1.1 target vocabulary mismatch")
+        if not {"model", "model_config", "vocab_tokens"} <= checkpoint.keys():
+            raise ValueError("Missing Whole-song checkpoint fields")
+        if not isinstance(checkpoint["model"], dict) or not isinstance(checkpoint["model_config"], dict):
+            raise ValueError("Invalid Whole-song checkpoint state or configuration")
+        source = ModelConfig.from_dict(checkpoint["model_config"])
+        source.resolve_soft_hints(None)
+        old = WindowVocab.for_model_config(source)
+        if not source.whole_song or checkpoint.get("vocab_tokens") != old.id_to_token:
+            raise ValueError("Whole-song source vocabulary or architecture mismatch")
+        if old.id_to_token != vocab.id_to_token[:old.vocab_size]:
+            raise ValueError("Whole-song vocabulary prefix mismatch")
+        state = dict(checkpoint["model"])
+        target = self.state_dict()
+        allowed = set()
+        if source.enable_struct_head and self.struct_head is None:
+            raise ValueError("Cannot discard trained STRUCT head")
+        if not source.enable_struct_head and self.struct_head is not None:
+            allowed.update({
+                "struct_norm.weight", "struct_norm.bias", "struct_head.0.weight",
+                "struct_head.0.bias", "struct_head.2.weight", "struct_head.2.bias",
+            })
+        if old.has_struct_tokens and self.struct_head is not None and (
+            source.enable_local_echo != self.cfg.enable_local_echo
+        ):
+            raise ValueError("v1.1 STRUCT head warm-start requires matching local Echo configuration")
+        if not source.enable_local_echo and self.cfg.enable_local_echo:
+            for i in range(self.cfg.mirror_start_layer, self.cfg.dec_layers):
+                for name in ("echo_loc_q.weight", "echo_loc_k.weight", "echo_loc_pos_scale",
+                             "echo_loc_gate_proj.weight", "echo_loc_gate_proj.bias", "alpha_loc_dir", "alpha_loc_mir"):
+                    allowed.add(f"dec_layers.{i}.{name}")
+        missing, extra = target.keys() - state.keys(), state.keys() - target.keys()
+        if missing != allowed or extra:
+            raise ValueError(f"v1.1 whitelist mismatch: missing={missing}, extra={extra}, expected={allowed}")
+        for key, value in state.items():
+            expected = target[key].shape
+            if key in ("tok_emb.weight", "lm_head.weight"):
+                expected = (old.vocab_size, self.cfg.d_model)
+            if not isinstance(value, torch.Tensor) or value.shape != expected:
+                raise ValueError(f"Shape mismatch for {key}: {getattr(value, 'shape', None)} != {expected}")
+        if self.tok_emb.weight is not self.lm_head.weight or not torch.equal(state["tok_emb.weight"], state["lm_head.weight"]):
+            raise ValueError("Embedding weight tying mismatch")
+        for key in allowed:
+            value = target[key]
+            zero_init = ("gate_proj" in key or "alpha_loc" in key or key.startswith("struct_head.2.")
+                         or key in ("struct_head.0.bias", "struct_norm.bias"))
+            if not value.isfinite().all() or bool(value.any()) == zero_init:
+                raise ValueError(f"Invalid v1.1 initialization: {key}")
+            state[key] = value
+        if not old.has_struct_tokens:
+            emb = state["tok_emb.weight"]
+            if emb.size(1) < 7 or not emb.is_floating_point():
+                raise ValueError("Orthogonal STRUCT embeddings require at least 7 floating-point dimensions")
+            rows = torch.empty(7, emb.size(1), device=emb.device, dtype=torch.float32)
+            nn.init.orthogonal_(rows)
+            rows = (rows * emb[old.bar_id].float().norm()).to(emb.dtype)
+            state["tok_emb.weight"] = state["lm_head.weight"] = torch.cat((emb, rows))
+        rows = state["tok_emb.weight"][350:]
+        if not rows.isfinite().all() or not rows.count_nonzero(dim=1).all():
+            raise ValueError("Invalid STRUCT embeddings")
+        self.load_state_dict(state)
+        return {"loaded": len(target) - len(allowed), "new_keys": sorted(allowed), "new_tokens": 357 - old.vocab_size}
+
+    def load_pretrained_into_whole_song(self, checkpoint: dict[str, Any], vocab_tokens: list[str]) -> dict[str, Any]:
         """Strict whitelist-validated warm-start into Shirabe-1.
 
-        Supports loading compatible V4/V5 checkpoints into whole-song architectures
-        (including RoPE-aligned or full-feature configurations).
+        Supports:
+          1. windowed -> whole-song (RoPE align)
+          2. windowed -> full whole-song
+          3. RoPE align -> full whole-song
+          4. full whole-song -> full whole-song
 
         Any unexpected missing key, unknown source key, shape mismatch, or violated zero-init
         invariant raises `ValueError` immediately (no silent fallback).
         """
-        if not self.cfg.whole_song_v5:
-            raise ValueError("load_v4_into_v5 requires target model with whole_song_v5=True")
+        if not self.cfg.whole_song:
+            raise ValueError("load_pretrained_into_whole_song requires target model with whole_song=True")
         if checkpoint.get("vocab_tokens") != vocab_tokens or len(vocab_tokens) != self.cfg.vocab_size:
-            raise ValueError("V5 warm-start vocabulary mismatch")
+            raise ValueError("Whole-song warm-start vocabulary mismatch")
 
         source = ModelConfig.from_dict(checkpoint["model_config"])
         if not (source.rhythm_conditioned and source.sustain_conditioned):
-            raise ValueError("load_v4_into_v5 requires a V4 or V5 sustain_conditioned source checkpoint")
+            raise ValueError("load_pretrained_into_whole_song requires a windowed or whole-song sustain_conditioned source checkpoint")
 
         core_fields = (
             "vocab_size",
@@ -1976,7 +2236,7 @@ class ShirabeModel(nn.Module):
         )
         for key in core_fields:
             if getattr(source, key) != getattr(self.cfg, key):
-                raise ValueError(f"V5 warm-start config mismatch: {key}={getattr(source, key)} vs {getattr(self.cfg, key)}")
+                raise ValueError(f"Whole-song warm-start config mismatch: {key}={getattr(source, key)} vs {getattr(self.cfg, key)}")
 
         raw_state = dict(checkpoint["model"])
         # Drop non-persistent sinusoidal buffer if saved by older scripts
@@ -1987,14 +2247,14 @@ class ShirabeModel(nn.Module):
         if not torch.equal(raw_state["tok_emb.weight"], raw_state["lm_head.weight"]):
             raise ValueError("Source checkpoint embedding and lm_head weights are not tied")
 
-        # Expected keys dropped only when upgrading from V4 (non-V5) -> V5
+        # Expected keys dropped only when upgrading from windowed -> whole-song
         allowed_dropped: set[str] = set()
-        if not source.whole_song_v5:
+        if not source.whole_song:
             allowed_dropped = {"dec_pos_emb.weight", "rhythm.bar_emb.weight"}
         extra_src = set(raw_state.keys()) - set(self.state_dict().keys())
         if extra_src != allowed_dropped:
             raise ValueError(
-                f"Unexpected dropped source keys in V5 warm-start: got={sorted(extra_src)}, "
+                f"Unexpected dropped source keys in Whole-song warm-start: got={sorted(extra_src)}, "
                 f"allowed={sorted(allowed_dropped)}"
             )
         filtered_src = {k: v for k, v in raw_state.items() if k not in allowed_dropped}
@@ -2004,7 +2264,7 @@ class ShirabeModel(nn.Module):
         must_be_zero: set[str] = set()
         must_be_nonzero: set[str] = set()
 
-        if not source.whole_song_v5:
+        if not source.whole_song:
             for k in ("rhythm.phrase_bar_emb.weight", "rhythm.song_progress_proj.weight"):
                 allowed_new.add(k)
                 must_be_zero.add(k)
@@ -2013,7 +2273,7 @@ class ShirabeModel(nn.Module):
                 allowed_new.add(k)
                 must_be_zero.add(k)
 
-        if self.cfg.v5_enable_global_enc and not source.v5_enable_global_enc:
+        if self.cfg.enable_global_enc and not source.enable_global_enc:
             allowed_new.add("macro_summary_proj.weight")
             must_be_zero.add("macro_summary_proj.weight")
             allowed_new.add("up_4_to_24.weight")
@@ -2029,7 +2289,7 @@ class ShirabeModel(nn.Module):
                     allowed_new.add(k)
                     must_be_zero.add(k)
 
-        if self.cfg.v5_enable_ssm_bias and not source.v5_enable_ssm_bias:
+        if self.cfg.enable_ssm_bias and not source.enable_ssm_bias:
             for i in range(self.cfg.dec_layers):
                 for suffix in (
                     "ssm_bias_proj.weight",
@@ -2041,8 +2301,8 @@ class ShirabeModel(nn.Module):
                     allowed_new.add(k)
                     must_be_zero.add(k)
 
-        if self.cfg.v5_enable_mirror_value and not source.v5_enable_mirror_value:
-            for i in range(self.cfg.v5_mirror_start_layer, self.cfg.dec_layers):
+        if self.cfg.enable_mirror_value and not source.enable_mirror_value:
+            for i in range(self.cfg.mirror_start_layer, self.cfg.dec_layers):
                 for k in self.state_dict():
                     if k.startswith((f"dec_layers.{i}.mir_", f"dec_layers.{i}.echo_")):
                         allowed_new.add(k)
@@ -2059,13 +2319,13 @@ class ShirabeModel(nn.Module):
         missing_in_src = set(current.keys()) - set(filtered_src.keys())
         if missing_in_src != allowed_new:
             raise ValueError(
-                f"V5 warm-start whitelist mismatch: unexpected_missing={sorted(missing_in_src - allowed_new)}, "
+                f"Whole-song warm-start whitelist mismatch: unexpected_missing={sorted(missing_in_src - allowed_new)}, "
                 f"expected_new_already_present={sorted(allowed_new - missing_in_src)}"
             )
 
         for k, v in filtered_src.items():
             if current[k].shape != v.shape:
-                raise ValueError(f"V5 warm-start shape mismatch for {k}: src={tuple(v.shape)} vs dst={tuple(current[k].shape)}")
+                raise ValueError(f"Whole-song warm-start shape mismatch for {k}: src={tuple(v.shape)} vs dst={tuple(current[k].shape)}")
 
         merged = {**current, **filtered_src}
         self.load_state_dict(merged, strict=True)
@@ -2074,10 +2334,10 @@ class ShirabeModel(nn.Module):
         # the loaded pretrained W_V (`GELU(z) - GELU(-z) == z`), so v_mir lands directly in the layer's
         # pretrained V subspace while alpha_mir == 0.0 preserves exact Step-0 zero perturbation.
         n_mir_svd = 0
-        if self.cfg.v5_enable_mirror_value and not source.v5_enable_mirror_value:
+        if self.cfg.enable_mirror_value and not source.enable_mirror_value:
             with torch.no_grad():
                 for layer in self.dec_layers:
-                    if isinstance(layer, V5DecoderLayer) and layer.enable_mirror_value:
+                    if isinstance(layer, WholeSongDecoderLayer) and layer.enable_mirror_value:
                         assert layer.mir_down is not None and layer.mir_up is not None and layer.mir_ln is not None
                         D = layer.d_model
                         bottleneck = layer.mir_down.out_features
@@ -2106,13 +2366,13 @@ class ShirabeModel(nn.Module):
         post_sd = self.state_dict()
         for k in sorted(must_be_zero):
             if int(post_sd[k].count_nonzero().item()) != 0:
-                raise ValueError(f"V5 warm-start zero-init invariant violated for {k}")
+                raise ValueError(f"Whole-song warm-start zero-init invariant violated for {k}")
         for k in sorted(must_be_nonzero):
             if int(post_sd[k].count_nonzero().item()) == 0:
-                raise ValueError(f"V5 Mirror-View bottleneck must be non-zero initialized: {k}")
+                raise ValueError(f"Whole-song Mirror-View bottleneck must be non-zero initialized: {k}")
 
         return {
-            "source_kind": "v5" if source.whole_song_v5 else "v4",
+            "source_kind": "v5" if source.whole_song else "v4",
             "loaded_keys": len(filtered_src),
             "dropped_keys": sorted(allowed_dropped),
             "new_keys": sorted(allowed_new),
@@ -2141,7 +2401,7 @@ class ShirabeModel(nn.Module):
     def load_pretrained_with_context_resize(self, state_dict: dict[str, torch.Tensor]) -> dict[str, str]:
         """Load pretrained legacy checkpoint weights while cleanly resizing dec_pos_emb if max_dec_len changed."""
         if self.dec_pos_emb is None:
-            raise ValueError("load_pretrained_with_context_resize is only for legacy (non-V5) models")
+            raise ValueError("load_pretrained_with_context_resize is only for legacy (non-whole-song) models")
         new_sd = dict(state_dict)
         notes: dict[str, str] = {}
 
@@ -2186,6 +2446,41 @@ class ShirabeModel(nn.Module):
             keep = keep | all_masked
         return keep[:, None, None, :]
 
+    def _struct_bar_features(self, plan: PlanBatch, batch: int, bars: int, zero_ssm: bool) -> torch.Tensor:
+        """Cache lag matches, distant matches, progress and the current bar's audio descriptor."""
+        if bars < 1:
+            raise ValueError("STRUCT features require at least one bar")
+        if plan.ssm_3ch is None or plan.ssm_3ch.shape != (batch, bars, bars, 3):
+            raise ValueError(f"Expected ssm_3ch of shape {(batch, bars, bars, 3)}")
+        for name in ("s1_sharp", "sp4_sharp", "s_max_src"):
+            value = getattr(plan, name)
+            if value is None or value.shape != (batch, bars, bars):
+                raise ValueError(f"Expected {name} of shape {(batch, bars, bars)}")
+        macro = plan.bar_macro_summary
+        if macro is not None and macro.shape != (batch, bars, MACRO_SUMMARY_DIM):
+            raise ValueError(f"Expected bar_macro_summary of shape {(batch, bars, MACRO_SUMMARY_DIM)}")
+
+        b = torch.arange(bars, device=plan.s_max_src.device)
+        progress = (b.float() / max(1, bars - 1)).view(1, bars, 1).expand(batch, -1, -1)
+        if macro is None or zero_ssm:
+            macro = progress.new_zeros(batch, bars, MACRO_SUMMARY_DIM)
+        if zero_ssm:
+            return torch.cat((progress.new_zeros(batch, bars, 11), progress, macro), dim=-1)
+
+        src_ok = plan.s_max_src.diagonal(dim1=1, dim2=2) > 0
+        lags = b.new_tensor(STRUCT_LOCAL_LAGS)
+        k = b[:, None] - lags
+        idx = k.clamp_min(0)
+        local_ok = (k >= 0) & src_ok[:, idx]
+        far_ok = (b[:, None] - b >= self.cfg.echo_min_lag_bars) & src_ok[:, None, :]
+        has_far = far_ok.any(-1, keepdim=True)
+        local, far = [], []
+        for sim in (plan.s1_sharp, plan.sp4_sharp):
+            local.append(sim.gather(2, idx.expand(batch, -1, -1)).masked_fill(~local_ok, 0.0))
+            best = sim.masked_fill(~far_ok, -torch.inf).amax(-1, keepdim=True)
+            far.append(best.masked_fill(~has_far, 0.0))
+        return torch.cat((*local, *far, (far[1] >= 0.35).float(), progress, macro), dim=-1)
+
     def encode(
         self,
         acoustic: torch.Tensor,
@@ -2198,14 +2493,17 @@ class ShirabeModel(nn.Module):
         *,
         ablate_ssm: str = "none",
         disable_mirror_value: bool = False,
+        disable_local_echo: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None] | EncoderContext:
         if (plan is None) != (self.rhythm is None):
-            raise ValueError("Exactly V3/V4/V5 checkpoints require a PlanBatch")
+            raise ValueError("Exactly V3/V4/Whole-song checkpoints require a PlanBatch")
         if ablate_ssm not in ("none", "off", "zero", "mismatch"):
             raise ValueError(f"Unsupported ablate_ssm mode: {ablate_ssm!r}")
         is_ssm_zero = ablate_ssm in ("off", "zero")
-        if (ablate_ssm != "none" or disable_mirror_value) and not self.cfg.whole_song_v5:
-            raise ValueError("Causal interventions (ablate_ssm / disable_mirror_value) require a V5 model")
+        if disable_local_echo and not self.cfg.enable_local_echo:
+            raise ValueError("disable_local_echo requires v1.1 local Echo")
+        if (ablate_ssm != "none" or disable_mirror_value) and not self.cfg.whole_song:
+            raise ValueError("Causal interventions (ablate_ssm / disable_mirror_value) require a whole-song model")
 
         const_emb = self.tok_emb(const_ids)
         x = self.audio_frontend(acoustic, mert, meta, enc_region_ids, const_emb)
@@ -2214,7 +2512,7 @@ class ShirabeModel(nn.Module):
 
         enc_keep_mask = self._build_enc_keep_mask(enc_padding_mask)
 
-        if not self.cfg.whole_song_v5:
+        if not self.cfg.whole_song:
             for layer in self.enc_layers:
                 x = layer(x, attn_mask=enc_keep_mask)
             memory = self.enc_norm(x)
@@ -2226,7 +2524,7 @@ class ShirabeModel(nn.Module):
         assert plan is not None and self.rhythm is not None
         B_batch, L24, _ = x.shape
         if L24 % 24 != 0:
-            raise ValueError(f"V5 encoder frame length must be divisible by 24, got {L24}")
+            raise ValueError(f"Whole-song encoder frame length must be divisible by 24, got {L24}")
         B_bars = L24 // 24
 
         valid_24 = None if enc_padding_mask is None else (~enc_padding_mask)
@@ -2242,10 +2540,15 @@ class ShirabeModel(nn.Module):
         ssm_3ch = plan.ssm_3ch
         s_max_src = plan.s_max_src
         macro_sum = plan.bar_macro_summary
+        struct_bar_feats = None
+        if self.struct_head is not None:
+            struct_bar_feats = self._struct_bar_features(plan, B_batch, B_bars, is_ssm_zero)
+            if macro_sum is None and self.cfg.enable_global_enc:
+                macro_sum = struct_bar_feats[..., 12:]
 
-        if self.cfg.v5_enable_global_enc:
+        if self.cfg.enable_global_enc:
             if macro_sum is None or s1_sharp is None or sp4_sharp is None:
-                raise ValueError("V5 with v5_enable_global_enc=True requires bar_macro_summary, s1_sharp, sp4_sharp")
+                raise ValueError("Whole-song model with enable_global_enc=True requires bar_macro_summary, s1_sharp, sp4_sharp")
             if is_ssm_zero:
                 s1_sharp = torch.zeros_like(s1_sharp)
                 sp4_sharp = torch.zeros_like(sp4_sharp)
@@ -2258,9 +2561,9 @@ class ShirabeModel(nn.Module):
                 macro_24 = macro_24 * valid_24.unsqueeze(-1).to(x.dtype)
             x = x + macro_24
 
-        if self.cfg.v5_enable_ssm_bias:
+        if self.cfg.enable_ssm_bias:
             if ssm_3ch is None or s_max_src is None:
-                raise ValueError("V5 with v5_enable_ssm_bias=True requires ssm_3ch and s_max_src")
+                raise ValueError("Whole-song model with enable_ssm_bias=True requires ssm_3ch and s_max_src")
             if is_ssm_zero:
                 ssm_3ch = torch.zeros_like(ssm_3ch)
                 s_max_src = torch.zeros_like(s_max_src)
@@ -2273,7 +2576,7 @@ class ShirabeModel(nn.Module):
                 x = layer(x, valid_24)
 
         enc_1: torch.Tensor | None = None
-        if self.cfg.v5_enable_global_enc:
+        if self.cfg.enable_global_enc:
             assert (
                 self.down_24_to_4 is not None
                 and self.global_enc_layers is not None
@@ -2304,12 +2607,14 @@ class ShirabeModel(nn.Module):
             enc_1=enc_1,
             enc_pad_bars=enc_pad_bars,
             num_enc_bars=B_bars,
+            struct_bar_feats=struct_bar_feats,
             s1_sharp=s1_sharp,
             sp4_sharp=sp4_sharp,
             ssm_3ch=ssm_3ch,
             s_max_src=s_max_src,
             ablate_ssm=ablate_ssm,
             disable_mirror_value=bool(disable_mirror_value),
+            disable_local_echo=disable_local_echo,
         )
 
     def allocate_static_kv_cache(
@@ -2321,7 +2626,7 @@ class ShirabeModel(nn.Module):
         *,
         need_eviction: bool = True,
     ) -> DecoderCache:
-        """Pre-allocate static self-attention KV buffers, cross-attention KV, and V5 invariant bias tables once."""
+        """Pre-allocate static self-attention KV buffers, cross-attention KV, and Whole-song invariant bias tables once."""
         context = memory if isinstance(memory, EncoderContext) else None
         if context is not None:
             if context.enc_1 is not None:
@@ -2337,36 +2642,37 @@ class ShirabeModel(nn.Module):
         cache.context = context
 
         lag_bucket = mod_period = causal_bar = None
-        if self.cfg.whole_song_v5:
+        if self.cfg.whole_song:
             assert context is not None
             cache.tok_bar_buf = torch.full((batch_size, max_seq_len), -1, dtype=torch.long, device=dev)
             cache.tok_pos_buf = torch.full((batch_size, max_seq_len), -1, dtype=torch.long, device=dev)
             cache.k_raw_bufs = []
             cache.k_echo_bufs = []
+            cache.k_echo_loc_bufs = []
             cache.v_mir_bufs = []
             cache.v_both_bufs = []
-            cache.v5_layer_caches = []
+            cache.ws_layer_caches = []
             B_bars = int(context.num_enc_bars)
-            if self.cfg.v5_enable_ssm_bias:
+            if self.cfg.enable_ssm_bias:
                 assert context.s_max_src is not None
                 lag_bucket, mod_period, causal_bar = _build_lag_and_period_tables(B_bars, dev)
-                cache.v5_s_past_bar = torch.where(
+                cache.ws_s_past_bar = torch.where(
                     causal_bar.unsqueeze(0), context.s_max_src.to(dt), torch.zeros((), device=dev, dtype=dt)
                 ).contiguous()
 
         for layer in self.dec_layers:
             k_buf = torch.empty((batch_size, self.cfg.nhead, max_seq_len, head_dim), dtype=dt, device=dev)
             ck, cv = layer.project_cross_kv(mem_all)
-            if self.cfg.whole_song_v5:
+            if self.cfg.whole_song:
                 assert (
                     cache.k_raw_bufs is not None
                     and cache.k_echo_bufs is not None
                     and cache.v_mir_bufs is not None
                     and cache.v_both_bufs is not None
-                    and cache.v5_layer_caches is not None
+                    and cache.ws_layer_caches is not None
                     and context is not None
                 )
-                assert isinstance(layer, V5DecoderLayer)
+                assert isinstance(layer, WholeSongDecoderLayer)
                 if need_eviction:
                     cache.k_raw_bufs.append(
                         torch.empty((batch_size, self.cfg.nhead, max_seq_len, head_dim), dtype=dt, device=dev)
@@ -2388,7 +2694,10 @@ class ShirabeModel(nn.Module):
                     cache.k_echo_bufs.append(None)
                     cache.v_mir_bufs.append(None)
                     cache.v_both_bufs.append(None)
-                cache.v5_layer_caches.append(
+                cache.k_echo_loc_bufs.append(
+                    torch.empty_like(cache.k_echo_bufs[-1]) if layer.enable_mirror_value and layer.local_lags else None
+                )
+                cache.ws_layer_caches.append(
                     layer.precompute_static_cache(
                         ck.to(dt),
                         cv.to(dt),
@@ -2432,18 +2741,18 @@ class ShirabeModel(nn.Module):
         Re-rotates `K_raw` with contiguous RoPE positions `[0, K_kept)` while preserving exact original
         `(tok_bar, tok_pos)` coordinates for Audio-SSM, Music-Lag, and Cross-Attention relative biases.
         """
-        if not self.cfg.whole_song_v5:
+        if not self.cfg.whole_song:
             raise ValueError("evict_kv_cache is only supported for Shirabe-1 models")
         if cache.tok_bar_buf is None or cache.tok_pos_buf is None or cache.k_raw_bufs is None:
-            raise ValueError("DecoderCache missing V5 Pre-RoPE buffers")
+            raise ValueError("DecoderCache missing Whole-song Pre-RoPE buffers")
         if cache.context is None:
             raise ValueError("DecoderCache missing EncoderContext")
         if cache.tok_bar_buf.size(0) != 1:
             raise ValueError("Pre-RoPE similarity-aware KV eviction currently requires batch_size=1")
 
         cur_len = int(cache.length)
-        eff_target = int(self.cfg.v5_kv_target_keep if target_keep is None else target_keep)
-        eff_recent = int(self.cfg.v5_kv_keep_recent_bars if keep_recent_bars is None else keep_recent_bars)
+        eff_target = int(self.cfg.kv_target_keep if target_keep is None else target_keep)
+        eff_recent = int(self.cfg.kv_keep_recent_bars if keep_recent_bars is None else keep_recent_bars)
         if cur_len <= eff_target:
             return cur_len
 
@@ -2506,7 +2815,7 @@ class ShirabeModel(nn.Module):
         new_pos = torch.arange(k_kept, device=device, dtype=torch.long).unsqueeze(0)
         head_dim = self.cfg.d_model // self.cfg.nhead
         k_dtype = cache[0][0][0].dtype
-        cos, sin = _compute_rope_cos_sin(new_pos, head_dim, self.cfg.v5_rope_theta_dec, k_dtype)
+        cos, sin = _compute_rope_cos_sin(new_pos, head_dim, self.cfg.rope_theta_dec, k_dtype)
 
         for layer_idx in range(len(self.dec_layers)):
             k_buf, v_buf = cache[layer_idx][0]
@@ -2522,6 +2831,9 @@ class ShirabeModel(nn.Module):
                 ke_buf = cache.k_echo_bufs[layer_idx]
                 assert ke_buf is not None
                 ke_buf[:, :, :k_kept, :] = ke_buf.index_select(2, idx_t)
+            if cache.k_echo_loc_bufs is not None and cache.k_echo_loc_bufs[layer_idx] is not None:
+                local = cache.k_echo_loc_bufs[layer_idx]
+                local[:, :, :k_kept] = local.index_select(2, idx_t)
             if cache.v_mir_bufs is not None and cache.v_mir_bufs[layer_idx] is not None:
                 vm_buf = cache.v_mir_bufs[layer_idx]
                 assert vm_buf is not None
@@ -2551,7 +2863,7 @@ class ShirabeModel(nn.Module):
             x = x + time
         if self.rhythm is not None:
             if context is None:
-                raise ValueError("Missing V3/V4/V5 encoder context")
+                raise ValueError("Missing V3/V4/Whole-song encoder context")
             residual, state, readout = self.rhythm.forward_with_readout(ids, segments, context, previous)
             x = x + residual
         out = self.dec_drop(x)
@@ -2618,7 +2930,7 @@ class ShirabeModel(nn.Module):
         new_cache.time_state = state
         new_cache.length = past_len + T
 
-        if not self.cfg.whole_song_v5:
+        if not self.cfg.whole_song:
             for idx, layer in enumerate(self.dec_layers):
                 p_self = past_key_values[idx][0] if past_key_values is not None else None
                 p_cross = past_key_values[idx][1] if past_key_values is not None else None
@@ -2675,16 +2987,24 @@ class ShirabeModel(nn.Module):
         )
         q_pos = torch.where(is_active_bar & (readout.pos >= 0), readout.pos, torch.full_like(readout.pos, -1))
 
+        cur_struct = None
+        if self.cfg.enable_struct_tokens:
+            previous_struct = past_key_values.cur_struct if past_len else None
+            if past_len and previous_struct is None:
+                raise ValueError("Missing cached STRUCT state")
+            cur_struct = DecoderTime.scan_struct(dec_input_ids, dec_segment_ids, self.struct_bar_id, previous_struct)
+            new_cache.cur_struct = cur_struct[:, -1:]
+
         # Mirror-View Value embedding (shared across Layers 2-5)
         e_mir: torch.Tensor | None = None
-        if self.cfg.v5_enable_mirror_value and not context.disable_mirror_value:
+        if self.cfg.enable_mirror_value and not context.disable_mirror_value:
             e_mir = self.tok_emb(self.mirror_tok_lut[dec_input_ids]) * math.sqrt(self.cfg.d_model)
 
         # Update cached token bar/pos buffers for static or dynamic KV-cache
         k_bars_all: torch.Tensor | None = None
         k_pos_all: torch.Tensor | None = None
-        v5_layer_caches = past_key_values.v5_layer_caches if past_key_values is not None else None
-        v5_s_past_bar = past_key_values.v5_s_past_bar if past_key_values is not None else None
+        ws_layer_caches = past_key_values.ws_layer_caches if past_key_values is not None else None
+        ws_s_past_bar = past_key_values.ws_s_past_bar if past_key_values is not None else None
         if past_key_values is not None and cache_pos is not None and past_key_values.tok_bar_buf is not None:
             assert past_key_values.tok_pos_buf is not None
             end_pos = cache_pos + T
@@ -2696,10 +3016,11 @@ class ShirabeModel(nn.Module):
             new_cache.tok_pos_buf = past_key_values.tok_pos_buf
             new_cache.k_raw_bufs = past_key_values.k_raw_bufs
             new_cache.k_echo_bufs = past_key_values.k_echo_bufs
+            new_cache.k_echo_loc_bufs = past_key_values.k_echo_loc_bufs
             new_cache.v_mir_bufs = past_key_values.v_mir_bufs
             new_cache.v_both_bufs = past_key_values.v_both_bufs
-            new_cache.v5_layer_caches = v5_layer_caches
-            new_cache.v5_s_past_bar = v5_s_past_bar
+            new_cache.ws_layer_caches = ws_layer_caches
+            new_cache.ws_s_past_bar = ws_s_past_bar
             new_cache.eviction_count = past_key_values.eviction_count
         elif past_key_values is not None and past_key_values.tok_bar_buf is not None:
             assert past_key_values.tok_pos_buf is not None
@@ -2715,7 +3036,7 @@ class ShirabeModel(nn.Module):
             new_cache.tok_pos_buf = q_pos
 
         # Check q_bars < 0 at most ONCE across all 6 layers (0 times when caller guarantees active non-neg step)
-        if T == 1 and v5_layer_caches is not None:
+        if T == 1 and ws_layer_caches is not None:
             q_bars_has_neg = False if assume_nonneg_q_bars else bool((q_bars < 0).any().item())
         else:
             q_bars_has_neg = True
@@ -2723,7 +3044,7 @@ class ShirabeModel(nn.Module):
         # Precompute shared non-differentiable bar/pos tables only when not already in static cache
         lag_bucket = mod_period = causal_bar = None
         bar_oh = bar_oh_t = pos_oh = pos_oh_t = s_tok_past = causal_tok = None
-        if self.cfg.v5_enable_ssm_bias and v5_layer_caches is None:
+        if self.cfg.enable_ssm_bias and ws_layer_caches is None:
             assert context.ssm_3ch is not None and context.s_max_src is not None
             lag_bucket, mod_period, causal_bar = _build_lag_and_period_tables(B_bars, x.device)
             if past_key_values is None and not use_cache:
@@ -2738,11 +3059,11 @@ class ShirabeModel(nn.Module):
                 s_tok_past = torch.matmul(bar_oh, torch.matmul(s_past_bar, bar_oh_t))
                 causal_tok = torch.triu(torch.ones((T, T), device=x.device, dtype=torch.bool), diagonal=1)
 
-        # Precompute shared T == 1 step coordinates & RoPE ONCE across all 6 V5 layers (~120 fewer kernels/step)
+        # Precompute shared T == 1 step coordinates & RoPE ONCE across all 6 whole-song layers (~120 fewer kernels/step)
         step_meta: dict[str, torch.Tensor] | None = None
-        if T == 1 and v5_layer_caches is not None and k_bars_all is not None and k_pos_all is not None:
+        if T == 1 and ws_layer_caches is not None and k_bars_all is not None and k_pos_all is not None:
             l0 = self.dec_layers[0]
-            assert isinstance(l0, V5DecoderLayer)
+            assert isinstance(l0, WholeSongDecoderLayer)
             rope_dt = torch.get_autocast_dtype(x.device.type) if torch.is_autocast_enabled(x.device.type) else x.dtype
             rcos, rsin = _compute_rope_cos_sin(position_ids, l0.head_dim, l0.rope_theta, rope_dt, inv_freq=l0.rope_inv_freq)
             b_idx_1d = torch.arange(B, device=x.device)
@@ -2754,7 +3075,7 @@ class ShirabeModel(nn.Module):
             pair_p = pair_b & (q_pos >= 0) & (k_pos_all >= 0)
             qp_c = q_pos.clamp(0, 95)
             kp_c = k_pos_all.clamp(0, 95)
-            rel_offsets = v5_layer_caches[0].get("rel_offsets")
+            rel_offsets = ws_layer_caches[0].get("rel_offsets")
             step_meta = {
                 "rope_cos": rcos,
                 "rope_sin": rsin,
@@ -2769,8 +3090,8 @@ class ShirabeModel(nn.Module):
                 "qp_c": qp_c,
                 "kp_c": kp_c,
                 "s_val": (
-                    v5_s_past_bar[b_idx_1d, qb_c_1d].gather(1, kb_c)
-                    if v5_s_past_bar is not None
+                    ws_s_past_bar[b_idx_1d, qb_c_1d].gather(1, kb_c)
+                    if ws_s_past_bar is not None
                     else torch.zeros((B, k_bars_all.size(1)), device=x.device, dtype=rope_dt)
                 ),
             }
@@ -2779,8 +3100,8 @@ class ShirabeModel(nn.Module):
 
         # Precompute Path-3 16-bar Cross-Attn block plan ONCE across all 6 layers (avoids 6-12x GPU->CPU copies)
         cross_block_plan = None
-        if T > 1 and B_bars > 32 and v5_layer_caches is None:
-            W_cross = self.cfg.v5_cross_window_bars
+        if T > 1 and B_bars > 32 and ws_layer_caches is None:
+            W_cross = self.cfg.cross_window_bars
             cross_block_plan = []
             for bi in range(B):
                 tb = q_bars[bi]
@@ -2802,7 +3123,7 @@ class ShirabeModel(nn.Module):
 
         use_ckpt = self.gradient_checkpointing and self.training and (not use_cache) and (past_key_values is None)
         for idx, layer in enumerate(self.dec_layers):
-            assert isinstance(layer, V5DecoderLayer)
+            assert isinstance(layer, WholeSongDecoderLayer)
             p_self = past_key_values[idx][0] if past_key_values is not None else None
             p_cross = past_key_values[idx][1] if past_key_values is not None else None
             k_raw_b = (
@@ -2825,7 +3146,7 @@ class ShirabeModel(nn.Module):
                 if (past_key_values is not None and past_key_values.v_both_bufs is not None)
                 else None
             )
-            layer_sc = v5_layer_caches[idx] if v5_layer_caches is not None else None
+            layer_sc = ws_layer_caches[idx] if ws_layer_caches is not None else None
             if use_ckpt:
                 def _layer_fn(
                     _x, _mem, _pos_ids, _qb, _qp, _emir,
@@ -2842,6 +3163,7 @@ class ShirabeModel(nn.Module):
                         B_bars,
                         e_mir=_emir,
                         disable_mirror_value=context.disable_mirror_value,
+                        cur_struct=cur_struct, disable_local_echo=context.disable_local_echo,
                         enc_keep_mask=_ekm,
                         enc_pad_bars=_epb,
                         self_attn_mask=_sam,
@@ -2883,6 +3205,7 @@ class ShirabeModel(nn.Module):
                     B_bars,
                     e_mir=e_mir,
                     disable_mirror_value=context.disable_mirror_value,
+                    cur_struct=cur_struct, disable_local_echo=context.disable_local_echo,
                     enc_keep_mask=enc_keep_mask,
                     enc_pad_bars=context.enc_pad_bars,
                     self_attn_mask=self_attn_mask,
@@ -2907,13 +3230,15 @@ class ShirabeModel(nn.Module):
                     past_cross_kv=p_cross,
                     k_raw_buf=k_raw_b,
                     k_echo_buf=k_echo_b,
+                    k_echo_loc_buf=(past_key_values.k_echo_loc_bufs[idx]
+                                    if past_key_values is not None and past_key_values.k_echo_loc_bufs is not None else None),
                     v_mir_buf=v_mir_b,
                     v_both_buf=v_both_b,
                     use_cache=use_cache,
                     cache_pos=cache_pos,
                     cache_index=cache_index,
                     static_cache=layer_sc,
-                    precomp_s_past_bar=v5_s_past_bar,
+                    precomp_s_past_bar=ws_s_past_bar,
                     q_bars_has_neg=q_bars_has_neg,
                     cross_block_plan=cross_block_plan,
                     step_meta=step_meta,
@@ -2924,6 +3249,14 @@ class ShirabeModel(nn.Module):
 
         hidden = self.dec_norm(x)
         logits = self.lm_head(hidden)
+        if self.struct_head is not None:
+            feats = context.struct_bar_feats
+            if feats is None or feats.shape != (B, B_bars, 22):
+                raise ValueError(f"Expected STRUCT features of shape {(B, B_bars, 22)}")
+            idx = q_bars.clamp(0, B_bars - 1).unsqueeze(-1).expand(-1, -1, 22)
+            feat = feats.gather(1, idx).masked_fill((q_bars < 0).unsqueeze(-1), 0)
+            delta = self.struct_head(torch.cat((self.struct_norm(hidden), feat.to(hidden.dtype)), dim=-1))
+            logits = torch.cat((logits[..., :350], logits[..., 350:357] + delta), dim=-1)
         cache_out = new_cache if use_cache else None
         if return_tok_bar:
             if return_hidden:
@@ -2953,6 +3286,7 @@ class ShirabeModel(nn.Module):
         return_tok_bar: bool = False,
         ablate_ssm: str = "none",
         disable_mirror_value: bool = False,
+        disable_local_echo: bool = False,
     ):
         encoded = self.encode(
             acoustic=acoustic,
@@ -2964,6 +3298,7 @@ class ShirabeModel(nn.Module):
             plan=plan,
             ablate_ssm=ablate_ssm,
             disable_mirror_value=disable_mirror_value,
+            disable_local_echo=disable_local_echo,
         )
         memory, enc_keep_mask = (encoded, None) if isinstance(encoded, EncoderContext) else encoded
         if return_role_logits and return_tok_bar:

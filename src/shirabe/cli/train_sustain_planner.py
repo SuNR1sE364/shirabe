@@ -30,7 +30,6 @@ from torch.utils.data import DataLoader, Dataset, Sampler
 from tqdm import tqdm
 import yaml
 
-from shirabe import CONFIG_DIR
 from shirabe.audio_features import ACOUSTIC_DIM, MERT_DIM, META_DIM
 from shirabe.audio_ssm import MACRO_SUMMARY_DIM
 from shirabe.beat_grid import BeatGrid
@@ -428,7 +427,7 @@ class PlannerRAMCache:
                 ra = rd["available"][:n_ticks].astype(np.bool_, copy=True)
                 oh = rd["hard"][:n_ticks].astype(np.bool_, copy=True)
             grid = BeatGrid.from_segments_dicts(ch.grid_segments)
-            _, _, hm = compute_bpm_and_hold_min_ticks(grid, n_ticks, ch.tick_shift)
+            _, _, hm = compute_bpm_and_hold_min_ticks(grid, n_ticks, ch.tick_shift, min_ms=0)
             oc = None
             if ch.other_chord_ticks:
                 oc = np.zeros(n_ticks, dtype=bool)
@@ -593,7 +592,7 @@ class WholeSongPlannerDataset(Dataset[dict[str, Any]]):
                 orig_hard = rd["hard"][:n_ticks].astype(np.bool_, copy=True)
 
             grid = BeatGrid.from_segments_dicts(ch.grid_segments)
-            _, _, hold_min = compute_bpm_and_hold_min_ticks(grid, n_ticks, ch.tick_shift)
+            _, _, hold_min = compute_bpm_and_hold_min_ticks(grid, n_ticks, ch.tick_shift, min_ms=0)
 
             other_chord = None
             if ch.other_chord_ticks:
@@ -1154,7 +1153,7 @@ def planner_param_groups(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Train whole-song Sustain Planner V1/V2.")
-    parser.add_argument("--config", type=Path, default=CONFIG_DIR / "Shirabe-1-planner.yaml")
+    parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--run-name", type=str, default=None)
     parser.add_argument("--stage", type=str, default=None, choices=["m2", "m3"])
     parser.add_argument("--variant", choices=["S0-FT", "S1", "S2", "S3"])
@@ -1207,7 +1206,11 @@ def _run_training(
     if args.joint:
         if variant == "v1" or not (args.init_from or args.resume):
             raise ValueError("--joint requires a V2 variant and --init-from or --resume")
-        tcfg_yaml.update(cfg.get("joint", {}))
+        tcfg_yaml.update(cfg["joint"])
+    if variant != "v1":
+        suffix = variant.lower().replace("-", "_") + ("_joint" if args.joint else "")
+        tcfg_yaml["run_name"] = f"{tcfg_yaml['run_name']}_{suffix}"
+
     if args.run_name is not None:
         tcfg_yaml["run_name"] = args.run_name
     if args.stage is not None:
@@ -1254,7 +1257,7 @@ def _run_training(
     scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
 
     ckpt_root = Path(args.checkpoints_dir) if args.checkpoints_dir else Path(paths.get("checkpoints_dir", "checkpoints"))
-    run_name = str(tcfg_yaml.get("run_name", "planner"))
+    run_name = str(tcfg_yaml.get("run_name", f"v4_planner_{stage}"))
     run_dir = ckpt_root / run_name
     run_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1376,7 +1379,7 @@ def _run_training(
         init_path = Path(init_from)
         if not init_path.is_file():
             raise FileNotFoundError(f"Missing init_from checkpoint: {init_path}")
-        init_ckpt = torch.load(init_path, map_location="cpu", weights_only=True)
+        init_ckpt = torch.load(init_path, map_location="cpu", weights_only=False)
         init_info = model.load_weights_from_checkpoint(
             init_ckpt, allow_missing_decoder=train_decoder and variant == "v1",
             warm_start_v2=variant != "v1" and not args.joint,
@@ -1396,7 +1399,14 @@ def _run_training(
     loss_yaml = dict(tcfg_yaml.get("loss", {}))
     if freeze_backbone:
         loss_yaml.update(occupancy_weight=0.0, boundary_weight=0.0, refine_weight=0.0, other_chord_weight=0.0)
+    if freeze_backbone and loss_yaml.get("block_excess", 0):
+        raise ValueError("Block calibration requires --joint with trainable occupancy heads")
     loss_cfg = PlannerLossConfig(
+        block_excess=float(loss_yaml.get("block_excess", 0)),
+        hold_balance=float(loss_yaml.get("hold_balance", 0)),
+        echo_bonus=float(loss_yaml.get("echo_bonus", 0)),
+        early_start_weight=float(loss_yaml.get("early_start_weight", 0)),
+        echo_skip_weight=float(loss_yaml.get("echo_skip_weight", 0)),
         start_weight=float(loss_yaml.get("start_weight", 1.0)),
         kind_weight=float(loss_yaml.get("kind_weight", 1.0)),
         end_weight=float(loss_yaml.get("end_weight", 1.0)),
@@ -1457,7 +1467,7 @@ def _run_training(
     best_epoch = 0
 
     if args.resume is not None:
-        ckpt = torch.load(args.resume, map_location="cpu", weights_only=True)
+        ckpt = torch.load(args.resume, map_location="cpu", weights_only=False)
         model.load_weights_from_checkpoint(ckpt, allow_missing_decoder=False)
         optimizer.load_state_dict(ckpt["optimizer"])
         start_epoch = int(ckpt["epoch"]) + 1
@@ -1716,7 +1726,7 @@ def main() -> None:
     rhythm_cache_dir = (
         Path(args.rhythm_cache_dir)
         if args.rhythm_cache_dir
-        else Path(paths.get("rhythm_cache_dir", processed_dir / "rhythm"))
+        else Path(paths.get("rhythm_cache_dir", processed_dir / "rhythm_v3"))
     )
 
     max_pct = tcfg_base.get("max_pct_over_5ms", 5.0)

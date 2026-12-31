@@ -57,24 +57,24 @@ model:
   rhythm_conditioned: true
   sustain_conditioned: true
   melody_96_dim: 128
-  whole_song_v5: true
-  v5_enable_global_enc: true
-  v5_enable_ssm_bias: true
-  v5_enable_mirror_value: true
-  v5_rope_theta_enc: 10000.0
-  v5_rope_theta_dec: 50000.0
-  v5_enc_window_frames: 384
-  v5_global_enc_layers: 2
-  v5_global_max_full_bars: 180
-  v5_global_window_frames: 512
-  v5_cross_window_bars: 8
-  v5_mirror_bottleneck: 128
-  v5_mirror_start_layer: 2
-  v5_echo_min_sim: 0.28
-  v5_echo_min_lag_bars: 16
-  v5_kv_max_ctx_tokens: 6144
-  v5_kv_target_keep: 4608
-  v5_kv_keep_recent_bars: 32
+  whole_song: true
+  enable_global_enc: true
+  enable_ssm_bias: true
+  enable_mirror_value: true
+  rope_theta_enc: 10000.0
+  rope_theta_dec: 50000.0
+  enc_window_frames: 384
+  global_enc_layers: 2
+  global_max_full_bars: 180
+  global_window_frames: 512
+  cross_window_bars: 8
+  mirror_bottleneck: 128
+  mirror_start_layer: 2
+  echo_min_sim: 0.28
+  echo_min_lag_bars: 16
+  kv_max_ctx_tokens: 6144
+  kv_target_keep: 4608
+  kv_keep_recent_bars: 32
   d_model: 512
   nhead: 8
   enc_layers: 4

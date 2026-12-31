@@ -52,6 +52,7 @@ KIND_ARC = 0
 KIND_HOLD = 1
 KIND_NAMES: tuple[str, str] = ("arc", "hold")
 ARC_MIN_TICKS = 48
+MIN_PLAN_SUSTAIN_MS = 150
 
 # 9 duration buckets (beats): <2, [2,3), [3,4), [4,6), [6,8), [8,12), [12,16), [16,24), >=24
 DURATION_BUCKET_EDGES_BEATS: tuple[float, ...] = (2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0, 24.0)
@@ -98,10 +99,28 @@ def duration_ticks_to_bucket(dur_ticks: int | np.ndarray) -> int | np.ndarray:
     return NUM_DURATION_BUCKETS - 1
 
 
+def _enforce_min_duration(ms_int: np.ndarray, spans: np.ndarray, min_ms: int) -> None:
+    """Extend short spans in place. An end at len(ms_int) is unreachable."""
+    ends = np.arange(len(ms_int)) + spans
+    starts = np.flatnonzero(ends < len(ms_int))
+    short = starts[ms_int[ends[starts]] - ms_int[starts] < min_ms]
+    spans[short] = np.searchsorted(ms_int, ms_int[short] + min_ms, side="left") - short
+
+
+def compute_arc_min_ticks(
+    ms_int: np.ndarray, *, min_ticks: int = ARC_MIN_TICKS, min_ms: int = MIN_PLAN_SUSTAIN_MS
+) -> np.ndarray:
+    arc_min = np.full(len(ms_int), int(min_ticks), dtype=np.int64)
+    _enforce_min_duration(ms_int, arc_min, min_ms)
+    return arc_min
+
+
 def compute_bpm_and_hold_min_ticks(
     grid: BeatGrid,
     num_ticks: int,
     tick_shift: int = 0,
+    *,
+    min_ms: int = MIN_PLAN_SUSTAIN_MS,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return per-tick (chart_ms_int, effective_bpm, min_plan_hold_ticks) matching arc_labels.py."""
     timings = grid.to_aff_timings()
@@ -157,6 +176,8 @@ def compute_bpm_and_hold_min_ticks(
                         break
                     cand += 1
                 hold_min[t] = (cand - t) if cand < num_ticks else num_ticks
+    if min_ms > 0:
+        _enforce_min_duration(ms_int, hold_min, min_ms)
     return ms_int, bpms, hold_min
 
 
@@ -186,6 +207,7 @@ class SustainDecodingFSM:
         valid_mask: np.ndarray | None = None,
         *,
         arc_only: bool = False,
+        arc_min_ticks: np.ndarray | None = None,
     ):
         if num_ticks <= 0:
             raise ValueError(f"num_ticks must be positive, got {num_ticks}")
@@ -193,6 +215,13 @@ class SustainDecodingFSM:
             raise ValueError(f"hold_min_ticks length {len(hold_min_ticks)} != num_ticks {num_ticks}")
         self.num_ticks = int(num_ticks)
         self.hold_min_ticks = np.asarray(hold_min_ticks, dtype=np.int64)
+        self.arc_min_ticks = (
+            np.full(num_ticks, ARC_MIN_TICKS, dtype=np.int64)
+            if arc_min_ticks is None
+            else np.asarray(arc_min_ticks, dtype=np.int64)
+        )
+        if self.arc_min_ticks.shape != (num_ticks,):
+            raise ValueError(f"arc_min_ticks shape {self.arc_min_ticks.shape} != ({num_ticks},)")
         self.valid_mask = (
             np.ones(num_ticks, dtype=bool)
             if valid_mask is None
@@ -205,7 +234,7 @@ class SustainDecodingFSM:
         # Timing and invalid gaps do not change between events. Only the
         # available prefix, boundary tick and STOP depend on the FSM state.
         ticks = np.arange(self.num_ticks, dtype=np.int64)
-        min_span = ARC_MIN_TICKS if arc_only else np.minimum(ARC_MIN_TICKS, self.hold_min_ticks)
+        min_span = self.arc_min_ticks if arc_only else np.minimum(self.arc_min_ticks, self.hold_min_ticks)
         self._possible_starts = self.valid_mask & (ticks + min_span < self.next_invalid_after)
 
         self.events: list[tuple[int, int, int]] = []  # (start_tick, kind_id, end_tick)
@@ -214,7 +243,7 @@ class SustainDecodingFSM:
 
     def min_len(self, start_tick: int, kind_id: int) -> int:
         if kind_id == KIND_ARC:
-            return ARC_MIN_TICKS
+            return int(self.arc_min_ticks[start_tick])
         if kind_id == KIND_HOLD:
             return int(self.hold_min_ticks[start_tick])
         raise ValueError(f"Invalid kind_id: {kind_id}")
@@ -541,6 +570,7 @@ class SustainPlannerConfig:
     variant: str = "v1"
     ref_tau: float = 10.0
     echo_feat_dim: int = ECHO_FEAT_DIM_V2
+    subtract_committed_echo: bool = False
 
     def __post_init__(self) -> None:
         if self.variant not in ("v1", "S0-FT", "S1", "S2", "S3"):
@@ -631,7 +661,16 @@ class PlannerHistory:
         gate = gate.to(pooled.dtype).unsqueeze(-1).expand(-1, -1, -1, 96, 1)
         return torch.cat((pooled, gate), dim=-1).flatten(2, 3)
 
-    def project_dot(self, cursor_bar: torch.Tensor, tau: float, proj_w: torch.Tensor) -> torch.Tensor:
+    def project_dot(
+        self,
+        cursor_bar: torch.Tensor,
+        tau: float,
+        proj_w: torch.Tensor,
+        *,
+        prev_start: torch.Tensor | None = None,
+        prev_kind: torch.Tensor | None = None,
+        tick_offset: int = 0,
+    ) -> torch.Tensor:
         """Compute echo dot product (6-ch or 14-ch expanded) without materializing huge (B,K,T,C) tensors."""
         b, queries, sources = self.similarity.shape
         src = torch.arange(sources, device=self.plan.device)
@@ -649,18 +688,34 @@ class PlannerHistory:
         pooled = pooled.view(b, k_steps, queries, 96, 5)
         w = proj_w[:, :k_steps].float()
         if w.size(-1) == 6:
+            eff_p = w[:, :, None, :5].expand(-1, -1, queries, -1)
             dot5 = torch.einsum("bkqtc,bkc->bkqt", pooled, w[..., :5])
             dotg = gate * w[..., 5:6].unsqueeze(2)
-            return (dot5 + dotg).flatten(2, 3)
-        # 14-ch expanded algebra: fold bar-constant gate into weights so no (B,K,T,14) buffer is allocated
-        g = gate  # (b, k, q, 1)
-        eff_p = w[:, :, None, :5] + g * w[:, :, None, 6:11]  # (b, k, q, 5)
-        eff_eh = w[:, :, None, 5:6] + g * w[:, :, None, 11:12]  # (b, k, q, 1)
-        eff_const = g * w[:, :, None, 12:13] + (g * g) * w[:, :, None, 13:14]  # (b, k, q, 1)
-        dot5 = torch.einsum("bkqtc,bkqc->bkqt", pooled, eff_p)
-        a_h = pooled[..., 4].flatten(2, 3)  # (b, k, T)
-        e_h = (F.pad(a_h[..., :-1], (1, 0)) - a_h).relu()
-        return dot5.flatten(2, 3) + e_h * eff_eh.expand(-1, -1, -1, 96).flatten(2, 3) + eff_const.expand(-1, -1, -1, 96).flatten(2, 3)
+            out = (dot5 + dotg).flatten(2, 3)
+        else:
+            # 14-ch expanded algebra: fold bar-constant gate into weights so no (B,K,T,14) buffer is allocated
+            g = gate  # (b, k, q, 1)
+            eff_p = w[:, :, None, :5] + g * w[:, :, None, 6:11]  # (b, k, q, 5)
+            eff_eh = w[:, :, None, 5:6] + g * w[:, :, None, 11:12]  # (b, k, q, 1)
+            eff_const = g * w[:, :, None, 12:13] + (g * g) * w[:, :, None, 13:14]  # (b, k, q, 1)
+            dot5 = torch.einsum("bkqtc,bkqc->bkqt", pooled, eff_p)
+            a_h = pooled[..., 4].flatten(2, 3)  # (b, k, T)
+            e_h = (F.pad(a_h[..., :-1], (1, 0)) - a_h).relu()
+            out = dot5.flatten(2, 3) + e_h * eff_eh.expand(-1, -1, -1, 96).flatten(2, 3) + eff_const.expand(-1, -1, -1, 96).flatten(2, 3)
+        if prev_start is not None and prev_kind is not None:
+            t_loc = prev_start[:, :k_steps] - tick_offset
+            valid = (prev_start[:, :k_steps] >= tick_offset) & (t_loc < queries * 96) & (prev_kind[:, :k_steps] >= 0)
+            if valid.any():
+                vb, vk = valid.nonzero(as_tuple=True)
+                vt = t_loc[vb, vk]
+                vq = vt // 96
+                vtau = vt % 96
+                vc = torch.where(prev_kind[vb, vk] == KIND_HOLD, 3, 0)
+                old_v = pooled[vb, vk, vq, vtau, vc]
+                delta = (old_v - 1.0).clamp_min(0.0) - old_v
+                out = out.clone()
+                out[vb, vk, vt] = out[vb, vk, vt] + delta * eff_p[vb, vk, vq, vc]
+        return out
 
     def project_step(self, cursor_bar_int: int | torch.Tensor, tau: float) -> torch.Tensor:
         """Cache the current cursor projection until a visible source changes."""
@@ -1352,6 +1407,11 @@ class SustainIntervalDecoder(nn.Module):
                 raise ValueError("SSM start pointer requires plan history")
             prev = prev_start_int.clamp_min(0) if isinstance(prev_start_int, torch.Tensor) else max(0, prev_start_int)
             echo = history.project_step(prev // 96, self.cfg.ref_tau)
+            if self.cfg.subtract_committed_echo:
+                echo = echo.clone()
+                cur = history.plan[:, tick_offset : tick_offset + echo.size(2), :]
+                echo[..., 0] = (echo[..., 0] - cur[:, None, :, 0]).clamp_min(0.0)
+                echo[..., 3] = (echo[..., 3] - cur[:, None, :, 3]).clamp_min(0.0)
             feat = self._echo_features(echo)
             proj = self.ref_start(h_cur).float()
             logits = logits + (proj.unsqueeze(2) * feat).sum(dim=-1)
@@ -1418,6 +1478,7 @@ class SustainIntervalDecoder(nn.Module):
         prev_start: torch.Tensor | None = None,  # absolute, -1 for BOS
         history: PlannerHistory | None = None,
         tick_offset: int = 0,
+        prev_kind: torch.Tensor | None = None,
     ) -> torch.Tensor:
         steps = h_dec.size(1)
         h_dec = self._eval_rows(h_dec)
@@ -1438,10 +1499,27 @@ class SustainIntervalDecoder(nn.Module):
             if history is None:
                 raise ValueError("SSM start pointer requires plan history")
             cursor = prev_start.clamp_min(0) // 96
+            sub = self.cfg.subtract_committed_echo and prev_kind is not None
             if self.training:
-                logits = logits + history.project_dot(cursor, self.cfg.ref_tau, self.ref_start(h_dec))
+                logits = logits + history.project_dot(
+                    cursor,
+                    self.cfg.ref_tau,
+                    self.ref_start(h_dec),
+                    prev_start=prev_start if sub else None,
+                    prev_kind=prev_kind if sub else None,
+                    tick_offset=tick_offset,
+                )
             else:
                 echo = history.project(cursor, self.cfg.ref_tau)
+                if sub:
+                    t_loc = prev_start[:, :steps] - tick_offset
+                    valid = (prev_start[:, :steps] >= tick_offset) & (t_loc < echo.size(2)) & (prev_kind[:, :steps] >= 0)
+                    if valid.any():
+                        echo = echo.clone()
+                        vb, vk = valid.nonzero(as_tuple=True)
+                        vt = t_loc[vb, vk]
+                        vc = torch.where(prev_kind[vb, vk] == KIND_HOLD, 3, 0)
+                        echo[vb, vk, vt, vc] = (echo[vb, vk, vt, vc] - 1.0).clamp_min(0.0)
                 logits = logits + self._echo_bias(self.ref_start, h_dec, echo)
         # STOP has no tick, no dt bucket and no reference.
         return torch.cat((logits, base[..., -1:]), dim=-1)
@@ -1643,7 +1721,8 @@ class SustainPlannerModel(nn.Module):
         h_dec = self.decoder.decode_hidden(step_in, enc_24, keep_24)
         k_start, k_end = self.decoder.precompute_keys(enc_96)
         prev_start = F.pad(ev_start, (1, 0), value=-1)
-        s_logits = self.decoder.start_logits(h_dec, k_start, prev_start, history)
+        prev_kind = F.pad(ev_kind, (1, 0), value=-1)
+        s_logits = self.decoder.start_logits(h_dec, k_start, prev_start, history, prev_kind=prev_kind)
         k_logits, e_logits, d_logits = self.decoder.predict_kind_and_end(
             h_dec[:, :-1, :], enc_96, k_end, ev_start, ev_kind, history
         )
@@ -1728,6 +1807,11 @@ class PlannerLossConfig:
     other_chord_weight: float = 0.1
     refine_pos_weight: float = 1.0
     boundary_pos_weight: float = 1.0
+    block_excess: float = 0.
+    hold_balance: float = 0.
+    echo_bonus: float = 0.
+    early_start_weight: float = 0.
+    echo_skip_weight: float = 0.
 
 
 def _masked_ce_scalar(
@@ -1743,6 +1827,72 @@ def _masked_ce_scalar(
                            ignore_index=-100, reduction="sum")
     denom = valid.sum() if class_weight is None else (class_weight[targets.clamp_min(0)] * valid).sum()
     return loss / torch.where(denom > 0, denom, 1)
+
+
+def block_excess_loss(logits, target, valid, constant):
+    """Penalize excess expected occupied hands in valid 16-bar blocks."""
+    probs = logits.float().softmax(-1)
+    expected = (probs * torch.arange(probs.size(-1), device=logits.device)).sum(-1)
+    width = 16 * 96
+    def blocks(x):
+        return F.pad(x, (0, -x.size(1) % width)).reshape(len(x), -1, width).sum(-1)
+    n = blocks(valid.float())
+    excess = blocks((expected - target.float()) * valid) / n.clamp_min(1)
+    weights = torch.where(constant[:, None] >= 10, 2., 1.)
+    return (excess.relu().square() * weights * n).sum() / n.sum().clamp_min(1)
+
+
+def _causal_echo_hit(batch, rows, ticks, history, channel):
+    sim = batch["s_p4"].float()
+    bars = torch.arange(sim.size(1), device=sim.device)
+    legal = (sim >= .45) & ((bars[:, None] - bars) >= 16)
+    if history is not None and channel in ("start", "end"):
+        b, q, s = sim.shape
+        scores = sim.masked_fill(~legal, 0.0)
+        peak = scores.amax(dim=-1, keepdim=True)
+        w = ((scores - peak) * 10.0).exp() * legal
+        w = w / w.sum(dim=-1, keepdim=True).clamp_min(1.0)
+        plan_bars = history.plan.float().reshape(b, s, 96, 5)
+        if channel == "start":
+            sig = plan_bars[..., 0] + plan_bars[..., 3]
+        else:
+            a_h = history.plan.float()[..., 4]
+            e_h = (F.pad(a_h[..., :-1], (1, 0)) - a_h).relu().reshape(b, s, 96)
+            sig = plan_bars[..., 1] + e_h
+        pooled = torch.bmm(w, sig).reshape(b, q * 96)
+        n_ticks = pooled.size(1)
+        return (ticks < n_ticks) & (pooled[rows[0], ticks.clamp_max(n_ticks - 1)] > 0.05)
+    strong = legal.any(-1)
+    bar = ticks // 96
+    return (bar < len(bars)) & strong[rows[0], bar.clamp_max(len(bars) - 1)]
+
+
+def echo_ce(loss, batch, rows, ticks, bonus, *, history=None, channel=None):
+    hit = _causal_echo_hit(batch, rows, ticks, history, channel)
+    weights = 1 + bonus * hit.float()
+    return (loss * weights).sum() / weights.sum()
+
+
+def echo_skip_loss(logits, target, rows, batch, history):
+    """Penalize probability mass placed strictly AFTER an echo-matched GT start tick (including STOP)."""
+    hit = _causal_echo_hit(batch, rows, target, history, "start")
+    if not hit.any():
+        return logits.new_zeros((), dtype=torch.float32)
+    probs = logits[hit].float().softmax(-1)
+    cols = torch.arange(logits.size(-1), device=logits.device)
+    skip = (probs * (cols > target[hit, None])).sum(-1)
+    return skip.square().mean()
+
+
+def early_start_loss(logits, target, rows, constant, stop_index=None):
+    """Penalize probability mass placed strictly before the GT next start tick (excluding STOP)."""
+    probs = logits.float().softmax(-1)
+    cols = torch.arange(logits.size(-1), device=logits.device)
+    early = (probs * (cols < target[:, None])).sum(-1)
+    weights = torch.where(constant[rows[0]] >= 10, 2.0, 1.0)
+    if stop_index is not None:
+        weights = weights * (target < stop_index).float()
+    return (early.square() * weights).sum() / weights.sum().clamp_min(1.0)
 
 
 def compute_planner_loss(
@@ -1818,6 +1968,9 @@ def compute_planner_loss(
             l_occ_hold = _masked_ce_scalar(aux_out["occ_hold"], batch["occ_hold"], tick_valid)
             l_occ_tot = _masked_ce_scalar(aux_out["occ_total"], batch["occ_total"], tick_valid)
             l_occ = (l_occ_arc + l_occ_hold + l_occ_tot) / 3.0
+            if loss_cfg.block_excess:
+                l_occ = l_occ + loss_cfg.block_excess * block_excess_loss(
+                    aux_out["occ_total"], batch["occ_total"], tick_valid, batch["constant"])
             l_bdy_sh = _masked_ce_scalar(aux_out["bdy_s_hold"], batch["bdy_s_hold"], tick_valid, class_weight=bdy_weight)
             l_bdy_eh = _masked_ce_scalar(aux_out["bdy_e_hold"], batch["bdy_e_hold"], tick_valid, class_weight=bdy_weight)
             l_bdy = 0.25 * (l_bdy_sa + l_bdy_ea + l_bdy_sh + l_bdy_eh)
@@ -1901,6 +2054,17 @@ def compute_planner_loss(
             s_logits_v = dec_out["start_logits"][start_rows].masked_fill(~batch["start_legal_mask"][start_rows], -1e9)
             s_gt = batch["start_target"][start_rows]
             l_start = F.cross_entropy(s_logits_v, s_gt, reduction="mean")
+            if loss_cfg.echo_bonus:
+                l_start = echo_ce(F.cross_entropy(s_logits_v, s_gt, reduction="none"), batch,
+                                  start_rows, s_gt, loss_cfg.echo_bonus, history=history, channel="start")
+            if loss_cfg.early_start_weight:
+                l_start = l_start + loss_cfg.early_start_weight * early_start_loss(
+                    s_logits_v, s_gt, start_rows, batch["constant"], stop_index=batch["stop_token_index"]
+                )
+            if loss_cfg.echo_skip_weight and history is not None:
+                l_start = l_start + loss_cfg.echo_skip_weight * echo_skip_loss(
+                    s_logits_v, s_gt, start_rows, batch, history
+                )
             if compute_metrics:
                 with torch.no_grad():
                     s_pred = s_logits_v.argmax(dim=-1)
@@ -1924,6 +2088,11 @@ def compute_planner_loss(
                     k_logits_v = dec_out["kind_logits"][kind_rows].masked_fill(~batch["kind_legal_mask"][kind_rows], -1e9)
                     k_gt = batch["ev_kind"][kind_rows]
                     l_kind = F.cross_entropy(k_logits_v, k_gt, reduction="mean")
+                    if loss_cfg.hold_balance:
+                        diff = k_logits_v.float().softmax(-1)[:, 1] - (k_gt == 1).float()
+                        sums = diff.new_zeros(len(ev_valid)).scatter_add_(0, kind_rows[0], diff)
+                        count = k_ambig.sum(1)
+                        l_kind = l_kind + loss_cfg.hold_balance * (sums.square() / count.clamp_min(1)).sum() / diff.numel()
                     if compute_metrics:
                         with torch.no_grad():
                             dec_stat_tensors["kind_hits"] = (k_logits_v.argmax(dim=-1) == k_gt).sum().float()
@@ -1933,6 +2102,8 @@ def compute_planner_loss(
             e_gt = batch["ev_end"][event_rows]
             e_loss_all = F.cross_entropy(e_logits_v, e_gt, reduction="none")
             l_end = e_loss_all.mean()
+            if loss_cfg.echo_bonus:
+                l_end = echo_ce(e_loss_all, batch, event_rows, e_gt, loss_cfg.echo_bonus, history=history, channel="end")
 
             d_logits_v = dec_out["dur_logits"][event_rows]
             d_gt = batch["ev_dur_bucket"][event_rows]
@@ -2376,6 +2547,7 @@ def prepare_sustain_planner_cache(
         raise ValueError(f"num_ticks must be a positive multiple of 96, got {n}")
 
     ms_int, bpms, hold_min = compute_bpm_and_hold_min_ticks(grid, n, tick_shift)
+    arc_min = compute_arc_min_ticks(ms_int)
     valid = np.ones(n, dtype=bool)
     for a, b in invalid:
         valid[a:b] = False
@@ -2439,6 +2611,7 @@ def prepare_sustain_planner_cache(
         "ms_int": ms_int,
         "bpms": bpms,
         "hold_min": hold_min,
+        "arc_min": arc_min,
         "valid": valid,
         "fsm_valid": fsm_valid,
         "chunks": chunks,
@@ -2615,6 +2788,7 @@ def sample_sustain_plan(
     ms_int = cache["ms_int"]
     bpms = cache["bpms"]
     hold_min = cache["hold_min"]
+    arc_min = cache["arc_min"]
     valid = cache["valid"]
     fsm_valid = cache["fsm_valid"]
     chunks = cache["chunks"]
@@ -2659,7 +2833,10 @@ def sample_sustain_plan(
             ctx = slice(ctx_b0, ctx_b1)
             history = PlannerHistory(structure["s_p4"][:, ctx], committed, ctx_b0)
 
-        fsm = SustainDecodingFSM(local_n, hold_min[ctx_t0:ctx_t1], local_fsm_valid, arc_only=model.cfg.arc_only)
+        fsm = SustainDecodingFSM(
+            local_n, hold_min[ctx_t0:ctx_t1], local_fsm_valid,
+            arc_only=model.cfg.arc_only, arc_min_ticks=arc_min[ctx_t0:ctx_t1],
+        )
         gen = torch.Generator(device="cpu").manual_seed(int(scfg.seed) + c_idx * 10007)
 
         sa_caches: list[tuple[torch.Tensor | None, torch.Tensor | None]] = [(None, None)] * n_dec_layers
@@ -2668,7 +2845,7 @@ def sample_sustain_plan(
         ticks_buf = torch.arange(local_n, device=dev) + ctx_t0
         t_grid_buf = torch.arange(local_n, device=dev)[None, None, :]
         graphs = None
-        if dev.type == "cuda" and not model.training and os.environ.get("SHIRABE_CUDA_GRAPHS", "1") == "1":
+        if dev.type == "cuda" and not model.training and os.environ.get("CHARTER_CUDA_GRAPHS", "1") == "1":
             graphs = _PlannerGraphs(model.decoder, enc_96, cross_kvs, ca_mask, k_start, k_end, history,
                                     ctx_t0, pe_table, amp_dtype)
 

@@ -543,3 +543,57 @@ def align_rhythm_raw_to_grid(
     aligned[valid] = raw["scores"][frames[valid]]
     plan_with_probs = replace(plan, probabilities=aligned)
     return aligned, valid, plan.hard, phase, plan_with_probs
+
+
+def fuse_grid_onsets(r8, available, hard, threshold, ssm, strength=0.50):
+    """Simultaneous residual fusion on the beat grid. Preserve snapped peaks away from crossings."""
+    if not 0 <= strength <= 0.5:
+        raise ValueError("Fusion strength must be in [0, 0.5]")
+    p = r8[:, 0].reshape(-1, 96)
+    valid = available.reshape(p.shape).astype(bool)
+    fused = r8.copy()
+    out = fused[:, 0].reshape(p.shape)
+    bars = np.arange(len(p))
+    for b in bars:
+        if ssm.invalid_source_bars[b]:
+            continue
+        sim = ssm.S_p4[b]
+        candidates = np.flatnonzero((abs(bars - b) >= 16) & (sim >= .55)
+                                    & (ssm.S1[b] >= .50) & ~ssm.invalid_source_bars)
+        if not candidates.size:
+            continue
+        src = candidates[np.argsort(-sim[candidates], kind="stable")[:2]]
+        weights = np.exp(12 * (sim[src] - sim[src].max()))
+        weights /= weights.sum()
+        energy = np.maximum(0., 1 - abs(ssm.bar_energy[src] - ssm.bar_energy[b]) / 2)
+        w = (weights * energy)[:, None] * valid[src]
+        diff = p[src] - p[b]
+        w *= abs(diff) <= .45
+        out[b] += strength * valid[b] * (w * diff).sum(0)
+
+    before, after = r8[:, 0], fused[:, 0]
+    change = (before >= threshold) != (after >= threshold)
+    result = hard.copy()
+    count = int(hard.sum())
+    budget = max(0, (count - 1) // 100)
+    # Leave all unaffected physical-frame peaks at their original snapped ticks.
+    for t in sorted(np.flatnonzero(change), key=lambda i: -abs(after[i] - before[i])):
+        nearby = slice(max(0, t - 2), t + 3)
+        add = after[t] >= threshold
+        if add and (result[nearby].any() or after[t] < after[nearby].max()):
+            continue
+        if not add and before[t] < before[nearby].max():
+            continue
+        delta = int(add) - int(result[t])
+        if abs(int(result.sum()) + delta - count) <= budget:
+            result[t] = add
+    return fused, result
+
+
+def fuse_audio_onsets(r8, available, hard, threshold, acoustic, mert, meta, invalid=()):
+    from .audio_ssm import audio_valid_from_meta, compute_audio_ssm
+
+    n = len(hard)
+    ssm = compute_audio_ssm(mert[:n // 2], acoustic[:n], audio_valid_from_meta(meta[:n]),
+                            invalid_intervals=invalid)
+    return fuse_grid_onsets(r8, available, hard, threshold, ssm)

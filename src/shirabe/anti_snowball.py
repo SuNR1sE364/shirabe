@@ -1,6 +1,6 @@
-"""Layer-1 inference-only decoupled anti-snowball decoding for Shirabe.
+"""Layer-1 inference-only decoupled anti-snowball decoding for Arcaea Charter.
 
-Motivation (582 >=9.0 official charts & 20-song V3/V4/V5 GPU audit):
+Motivation (582 >=9.0 official charts & 20-song Shirabe GPU audit):
   - Autoregressive charters at default `T=0.8, top_p=0.9` suffer from a 3-link
     short-range repetition loop (L1 exact repeat 2x GT, >=4-bar runs 5-8x GT,
     especially verbatim same-direction copies when rhythm repeats but audio changes).
@@ -9,7 +9,7 @@ Motivation (582 >=9.0 official charts & 20-song V3/V4/V5 GPU audit):
     probabilities (`TAP` vs `HOLD_START` vs `ARCTAP` vs `ARC_START`).
 
 Solution:
-  - Keep event-type / structural / Y / EASE distributions strictly unchanged via
+  - Keep event-type / structural distributions strictly unchanged via
     exact logsumexp-preserving group re-tempering.
   - Selectively soften ONLY spatial placement groups (`TAP_1..4`, `HOLD_START_1..4`,
     `ARC_START_0/1`, and `X_0..48` for `ARCTAP`/`ARC_START`) at lag=1 risk points
@@ -69,7 +69,7 @@ class AntiSnowballConfig:
     # Long-range chorus echo protection (uses Audio-SSM S_p4 matrix when supplied):
     # On bars with a strong earlier cross-section 4-bar phrase match (`max_{k <= b - min_lag} S_p4[b, k] >= thresh`),
     # lock placement temperature to `base_temperature` and skip non-echo softening/penalties so
-    # V5 preserves full chorus echo fidelity — UNLESS an active local multi-lag cycle fuse triggers.
+    # Whole-song mode preserves full chorus echo fidelity — UNLESS an active local multi-lag cycle fuse triggers.
     long_echo_protect_thresh: float = 0.45
     long_echo_min_lag: int = 16
     # Multi-lag (lag in {1, 2, 4}) cycle breaker & symmetric-chord snowball escape (strictly mirror-equivariant):
@@ -237,6 +237,9 @@ class AntiSnowballTracker:
         self._recent_taps: list[tuple[int, int]] = []  # (abs_tick, lane_1to4)
         self._arc_x_hist: dict[int, list[tuple[int, int]]] = {0: [], 1: []}  # color -> [(abs_tick, x_bin)]
 
+        self._floor_ids = {tid for tid, y in zip(self._y_tids, tb.y_bin_values) if y <= 0.05}
+        self._heights: dict[int, list[bool]] = {}
+        self._await_y = False
         # Diagnostics
         self.echo_protected_steps: int = 0
         self.echo_fuse_broken_steps: int = 0
@@ -250,6 +253,15 @@ class AntiSnowballTracker:
             for offset, bar_toks in enumerate(history_bar_tokens):
                 self._ingest_history_bar(base_b + offset, bar_toks)
 
+    def _track_height(self, bar: int, tid: int) -> None:
+        if tid == self.tables.arctap_id:
+            self._await_y = True
+        elif tid == self.tables.bar_id:
+            self._await_y = False
+        elif self._await_y and tid in self.tables.tid_to_y_bin:
+            self._heights.setdefault(bar, []).append(tid in self._floor_ids)
+            self._await_y = False
+
     def _ingest_history_bar(self, global_bar: int, bar_toks: Sequence[int]) -> None:
         tb = self.tables
         rec = _BarRecord()
@@ -258,6 +270,7 @@ class AntiSnowballTracker:
         pending_col = -1
         for raw_tid in bar_toks:
             tid = int(raw_tid)
+            self._track_height(global_bar, tid)
             if tid == tb.bar_id:
                 pos = 0
                 pending = ""
@@ -326,6 +339,9 @@ class AntiSnowballTracker:
         """Advance causal bar tracker with the committed token ID."""
         tb = self.tables
         tid = int(tid)
+        if tid in tb.struct_ids:
+            return
+        self._track_height(self._cur_bar, tid)
         if tid == tb.bar_id:
             if self._cur_bar >= self.start_bar:
                 self._update_bar_run_info(self._cur_bar)
@@ -514,6 +530,8 @@ class AntiSnowballTracker:
             return
 
         expect = base_state.expect
+        if expect == "NEED_STRUCT":
+            return
         if expect not in (
             "READY",
             "ARCTAP_X",
@@ -810,7 +828,14 @@ class AntiSnowballTracker:
                 if sub_arc_hit:
                     self.subbar_penalties_applied += 1
 
-        elif expect in ("ARCTAP_Y", "ARC_START_Y", "ARC_MOVE_Y"):
+        elif expect == "ARCTAP_Y":
+            recent = (self._heights.get(b, ()) for b in (cur_bar - 2, cur_bar - 1))
+            if all(sum(flags) > 0.4 * len(flags) for flags in recent):
+                self._retemper_group_inplace(
+                    row_logits, self._y_tids, {tid: 0.45 for tid in self._floor_ids},
+                    base_temp=cfg.base_temperature, target_temp=cfg.base_temperature
+                )
+        elif expect in ("ARC_START_Y", "ARC_MOVE_Y"):
             if abs(base_geom_t - cfg.base_temperature) > 1e-6:
                 self._retemper_group_inplace(
                     row_logits, self._y_tids, {}, base_temp=cfg.base_temperature, target_temp=base_geom_t

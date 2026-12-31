@@ -128,7 +128,7 @@ def decode_tokens_with_diagnostics(
     Unlike silent fallbacks, every malformed argument sequence, unmoved arc, unclosed object on a
     standalone/final window (`allow_open_carry=False`), or forced budget truncation is recorded.
     """
-    toks = [vocab.id_to_token[int(i)] for i in token_ids]
+    toks = [vocab.id_to_token[int(i)] for i in token_ids if i not in vocab.struct_ids]
     taps: list[CleanTap] = []
     holds: list[CleanHold] = []
     arctaps: list[CleanArcTap] = []
@@ -469,7 +469,7 @@ def analyze_window_integrity(
     """Analyze window completeness, sustained-object union coverage, and active-audio uncovered gaps.
 
     Separates genuine budget truncation / unclosed-object failures from legitimate low-NPS
-    sustained-arc sections and natural musical rests/silence.
+    sustained-arc sections (e.g. `linearaccelerator_2`) and natural musical rests/silence.
     """
     tpb = 96
     shift_beats = float(tick_shift) / 24.0
@@ -724,7 +724,7 @@ class _DecodeGraph:
         self.width = 0
         self.stream = torch.cuda.Stream(device=key_valid.device)
         self.model, self.memory, self.enc_keep_mask = model, memory, enc_keep_mask
-        self.weights = GraphWeights(model, amp_dtype, ("dec_layers.", "lm_head"))
+        self.weights = GraphWeights(model, amp_dtype, ("dec_layers.", "lm_head", "struct_norm", "struct_head"))
         self.key_valid, self.step_seg, self.amp_dtype = key_valid, step_seg, amp_dtype
         self.index = key_valid.new_empty(1, dtype=torch.long)
         self.ids = torch.empty_like(step_seg)
@@ -733,7 +733,7 @@ class _DecodeGraph:
         for (k, v), _ in cache:
             k[:, :, cache.length:].zero_()
             v[:, :, cache.length:].zero_()
-        for buffers in (cache.k_echo_bufs, cache.v_mir_bufs):
+        for buffers in (cache.k_echo_bufs, cache.k_echo_loc_bufs, cache.v_mir_bufs):
             for buf in buffers or ():
                 if buf is not None:
                     buf[:, :, cache.length:].zero_()
@@ -761,6 +761,8 @@ class _DecodeGraph:
                 for dst, src in zip(_state_tensors(self.cache.time_state),
                                     _state_tensors(updated.time_state), strict=True):
                     dst.copy_(src)
+                if self.cache.cur_struct is not None:
+                    self.cache.cur_struct.copy_(updated.cur_struct)
             finally:
                 self.graph.capture_end()
         current.wait_stream(self.stream)
@@ -800,9 +802,10 @@ def generate_window_batch(
     plan: PlanBatch | None = None,
     ablate_ssm: str = "none",
     disable_mirror_value: bool = False,
+    disable_local_echo: bool = False,
     return_eviction_count: bool = False,
 ):
-    """Autoregressively decode a batch of windows (or V5 whole songs) using left-padded prefill + KV cache."""
+    """Autoregressively decode a batch of windows (or whole songs) using left-padded prefill + KV cache."""
     if precomputed_memory is not None:
         if plan is not None:
             raise ValueError("Supply the encoded context or a plan, never both")
@@ -814,15 +817,15 @@ def generate_window_batch(
     B = len(prefixes)
     pref_lens = [len(p) for p in prefixes]
     max_pref = max(pref_lens)
-    is_v5 = bool(model.cfg.whole_song_v5)
+    is_whole_song = bool(model.cfg.whole_song)
 
-    # V5 RoPE removes fixed dec_pos_emb limit; B==1 ultra-long songs trigger Pre-RoPE KV eviction at max_ctx_tokens
-    if is_v5:
+    # Whole-song RoPE removes fixed dec_pos_emb limit; B==1 ultra-long songs trigger Pre-RoPE KV eviction at max_ctx_tokens
+    if is_whole_song:
         steps_limit = max(1, int(max_new_tokens))
         if B == 1:
             kv_alloc_len = min(
                 max_pref + steps_limit,
-                max(max_pref + 16, int(model.cfg.v5_kv_max_ctx_tokens)),
+                max(max_pref + 16, int(model.cfg.kv_max_ctx_tokens)),
             )
         else:
             kv_alloc_len = max_pref + steps_limit
@@ -862,9 +865,10 @@ def generate_window_batch(
             assert acoustic is not None and mert is not None and meta is not None
             assert enc_region_ids is not None and const_ids is not None
             enc_kwargs: dict[str, Any] = {}
-            if is_v5:
+            if is_whole_song:
                 enc_kwargs["ablate_ssm"] = ablate_ssm
                 enc_kwargs["disable_mirror_value"] = disable_mirror_value
+                enc_kwargs["disable_local_echo"] = disable_local_echo
             encoded = model.encode(
                 acoustic=acoustic,
                 mert=mert,
@@ -877,7 +881,7 @@ def generate_window_batch(
             )
         memory, enc_keep_mask = (encoded, None) if isinstance(encoded, EncoderContext) else encoded
         kv_dtype = amp_dtype if use_amp else (memory.memory if isinstance(memory, EncoderContext) else memory).dtype
-        need_evict = bool(is_v5 and B == 1 and (max_pref + steps_limit) > kv_alloc_len)
+        need_evict = bool(is_whole_song and B == 1 and (max_pref + steps_limit) > kv_alloc_len)
         past_kv = model.allocate_static_kv_cache(
             batch_size=B,
             max_seq_len=kv_alloc_len,
@@ -934,8 +938,8 @@ def generate_window_batch(
     graph = None
     sampling_graph = None
     use_graph = (device.type == "cuda" and not model.training
-                 and steps_limit >= 128 and (not is_v5 or logits_processor is not None)
-                 and os.environ.get("SHIRABE_CUDA_GRAPHS", "1") == "1")
+                 and steps_limit >= 128 and (not is_whole_song or logits_processor is not None)
+                 and os.environ.get("CHARTER_CUDA_GRAPHS", "1") == "1")
 
     for step in range(steps_limit):
         if bar_counts is not None:
@@ -957,8 +961,8 @@ def generate_window_batch(
         elif ((step + 1) % 8 == 0) and bool(finished.all().item()):
             break
 
-        # Ultra-long V5 Pre-RoPE similarity-aware KV-Cache eviction when reaching static slot cap
-        if is_v5 and cur_cache_pos >= kv_alloc_len:
+        # Ultra-long Whole-song Pre-RoPE similarity-aware KV-Cache eviction when reaching static slot cap
+        if is_whole_song and cur_cache_pos >= kv_alloc_len:
             assert past_kv is not None and past_kv.tok_bar_buf is not None
             cur_b = max(0, int(past_kv.tok_bar_buf[0, cur_cache_pos - 1].item()))
             new_len = model.evict_kv_cache(
@@ -984,8 +988,8 @@ def generate_window_batch(
         )
         # In constrained decoding, every active row has emitted BAR at step 0, so q_bars >= 0
         # for all unfinished rows (finished rows' outputs are ignored) -> 0 CPU-GPU syncs across all 6 layers.
-        assume_nonneg = bool(is_v5 and logits_processor is not None)
-        v5_step_kwargs = {"assume_nonneg_q_bars": assume_nonneg} if is_v5 else {}
+        assume_nonneg = bool(is_whole_song and logits_processor is not None)
+        whole_song_step_kwargs = {"assume_nonneg_q_bars": assume_nonneg} if is_whole_song else {}
         if use_graph and step >= 3:
             if graph is None:
                 graph = _DecodeGraph(model, memory, enc_keep_mask, past_kv, key_valid_buf, step_seg, amp_dtype)
@@ -1003,7 +1007,7 @@ def generate_window_batch(
                     use_cache=True,
                     cache_pos=cur_cache_pos,
                     return_hidden=True,
-                    **v5_step_kwargs,
+                    **whole_song_step_kwargs,
                 )
         cur_cache_pos += 1
 
@@ -1059,13 +1063,14 @@ def generate_window_batch(
     return generated
 
 
-def compute_v5_dynamic_token_budget(
+def compute_dynamic_token_budget(
     num_bars: int,
     song_plan: SongRhythmPlan | None = None,
     sustain_plan: SongSustainPlan | None = None,
     *,
     start_bar: int = 0,
     max_cap: int = 8192,
+    has_struct_tokens: bool = False,
 ) -> int:
     """Compute generous whole-song token budget from actual bar, onset, and sustain counts."""
     lo_t = start_bar * 96
@@ -1076,7 +1081,7 @@ def compute_v5_dynamic_token_budget(
         if sustain_plan is not None
         else num_bars
     )
-    est = num_bars * 16 + n_onsets * 6 + n_sustains * 36 + 512
+    est = num_bars * (16 + int(has_struct_tokens)) + n_onsets * 6 + n_sustains * 36 + 512
     # Allow ultra-long songs (>180 bars) or ultra-dense songs (>140 bars with high token demand)
     # to exceed 8192 smoothly via B=1 Pre-RoPE KV eviction without OOM.
     if num_bars > 180:
@@ -1152,11 +1157,13 @@ def generate_full_chart_tokens(
     raw_onset_scores: np.ndarray | None = None,
     ablate_ssm: str = "none",
     disable_mirror_value: bool = False,
+    force_struct_id: int | None = None,
+    disable_local_echo: bool = False,
     override_ssm: AudioSSMResult | None = None,
     dynamic_budget: bool = True,
     anti_snowball: AntiSnowballConfig | None = None,
 ) -> tuple[list[int], dict[str, Any]]:
-    """Generate full-song or single-clip chart token sequences (sliding-window for V3/V4, single-sequence for V5).
+    """Generate full-song or single-clip chart token sequences (sliding-window for V3/V4, single-sequence for whole-song).
 
     When `clip_bars` is provided, generates only `[start_bar_offset, start_bar_offset + clip_bars)`
     starting from clean neutral empty-hand state and cleanly closing active notes at clip end.
@@ -1164,10 +1171,10 @@ def generate_full_chart_tokens(
     Returns:
         (full_token_ids, stats) where full_token_ids = [BOS, CONST_*, BAR, ..., EOS].
     """
-    is_v5_whole_song = bool(model.cfg.whole_song_v5 and model.cfg.v5_enable_global_enc)
-    if (ablate_ssm != "none" or disable_mirror_value) and not model.cfg.whole_song_v5:
+    is_whole_song = bool(model.cfg.whole_song and model.cfg.enable_global_enc)
+    if (ablate_ssm != "none" or disable_mirror_value) and not model.cfg.whole_song:
         raise ValueError("ablate_ssm / disable_mirror_value require a Shirabe-1 model")
-    if retry_budget is not None and not is_v5_whole_song:
+    if retry_budget is not None and not is_whole_song:
         if song_plan is None or retry_min_run < 1:
             raise ValueError("Budget retry requires a Strict song plan and a positive retry_min_run")
         if not max_new_tokens < retry_budget <= model.cfg.max_dec_len:
@@ -1179,7 +1186,13 @@ def generate_full_chart_tokens(
     rng_gen.manual_seed(seed)
 
     const_tid = vocab.constant_to_token_id(chart_constant)
+    if vocab.has_struct_tokens != model.cfg.enable_struct_tokens or vocab.vocab_size != model.cfg.vocab_size:
+        raise ValueError("Generation vocabulary mismatch")
+    if vocab.has_struct_tokens and constraints is None:
+        raise ValueError("STRUCT generation requires constrained decoding")
     tables = ConstraintVocabTables(vocab) if constraints is not None else None
+    if tables is not None and vocab.has_struct_tokens:
+        tables.echo_min_lag_bars = model.cfg.echo_min_lag_bars
     physics_state = ChartPhysicsState()
     carry_state = CarryState()
     all_bars: list[list[int]] = []
@@ -1191,9 +1204,9 @@ def generate_full_chart_tokens(
     default_bpm = float(fallback_bpm) if fallback_bpm is not None else float(grid.segments[0].bpm)
 
     if model.cfg.rhythm_conditioned and song_plan is None:
-        raise ValueError("V3/V4/V5 generation requires a song_plan")
+        raise ValueError("Shirabe generation requires a song_plan")
     if model.cfg.sustain_conditioned and sustain_plan is None:
-        raise ValueError("Planner/V5 generation requires a sustain_plan")
+        raise ValueError("Charter Shirabe generation requires a sustain_plan")
     if sustain_plan is not None and sustain_plan.num_ticks != num_bars * 96:
         raise ValueError(
             f"Sustain plan tick length ({sustain_plan.num_ticks}) != num_bars * 96 ({num_bars * 96})"
@@ -1208,14 +1221,14 @@ def generate_full_chart_tokens(
     eff_end = num_bars if clip_bars is None else min(num_bars, eff_start + max(1, int(clip_bars)))
 
     # --- Shirabe-1 Single-Sequence Whole-Song Direct Generation (zero sliding windows, zero carry seams) ---
-    if is_v5_whole_song:
+    if is_whole_song:
         eff_bars = eff_end - eff_start
         ac_span = acoustic_full[eff_start * 96 : eff_end * 96].astype(np.float32, copy=False)
         me_span = mert_full[eff_start * 48 : eff_end * 48].astype(np.float32, copy=False)
         mt_span = meta_full[eff_start * 96 : eff_end * 96].astype(np.float32, copy=False)
         if len(ac_span) != eff_bars * 96 or len(me_span) != eff_bars * 48 or len(mt_span) != eff_bars * 96:
             raise ValueError(
-                f"V5 audio span mismatch for [{eff_start}, {eff_end}): "
+                f"Whole-song audio span mismatch for [{eff_start}, {eff_end}): "
                 f"ac={len(ac_span)}, me={len(me_span)}, mt={len(mt_span)}"
             )
 
@@ -1249,6 +1262,7 @@ def generate_full_chart_tokens(
             eff_min_ms = min_chart_ms if min_chart_ms is not None else constraints.min_chart_ms
             eff_max_ms = max_chart_ms if max_chart_ms is not None else constraints.max_chart_ms
             win_state = WindowConstraintState(
+                force_struct_id=force_struct_id,
                 tables=tables,
                 grid=grid,
                 start_bar=eff_start,
@@ -1300,8 +1314,8 @@ def generate_full_chart_tokens(
             s_max_src=torch.from_numpy(s_max_src[None]),
         )
 
-        dyn_budget = compute_v5_dynamic_token_budget(
-            eff_bars, song_plan, sustain_plan, start_bar=eff_start
+        dyn_budget = compute_dynamic_token_budget(
+            eff_bars, song_plan, sustain_plan, start_bar=eff_start, has_struct_tokens=vocab.has_struct_tokens
         )
         eff_limit = max(int(max_new_tokens), dyn_budget) if dynamic_budget else int(max_new_tokens)
 
@@ -1324,6 +1338,7 @@ def generate_full_chart_tokens(
             logits_processor=processor,
             ablate_ssm=ablate_ssm,
             disable_mirror_value=disable_mirror_value,
+            disable_local_echo=disable_local_echo,
             return_eviction_count=True,
         )
         gen_toks = gen_list[0]
@@ -1414,6 +1429,7 @@ def generate_full_chart_tokens(
                 eff_min_ms = min_chart_ms if min_chart_ms is not None else constraints.min_chart_ms
                 eff_max_ms = max_chart_ms if max_chart_ms is not None else constraints.max_chart_ms
                 win_state = WindowConstraintState(
+                    force_struct_id=force_struct_id,
                     tables=tables,
                     grid=grid,
                     start_bar=start_bar,

@@ -23,8 +23,21 @@ class XCalibrationConfig:
     center_repeat_weight: float = 0.0
     center_exit_weight: float = 1.0
     three_point_excess_weight: float = 0.0
+    floor_y_excess_weight: float = 0.
+    floor_y_thresh: float = .05
+    fast_single_dist_weight: float = 0.
+    fast_single_3pt_excess_weight: float = 0.
+
+    @property
+    def fast_enabled(self):
+        return bool(self.fast_single_dist_weight or self.fast_single_3pt_excess_weight)
 
     def __post_init__(self) -> None:
+        for name, value in vars(self).items():
+            if type(value) not in (int, float) or not np.isfinite(value) or value < 0:
+                raise ValueError(f"Invalid {name}: {value!r}")
+        if self.floor_y_thresh > 1 or type(self.dist_min_count) != int:
+            raise ValueError(f"Invalid calibration: {self}")
         if not 0 <= self.smooth_eps <= 1 or self.smooth_sigma <= 0:
             raise ValueError(f"Invalid X smoothing configuration: {self}")
         if self.dist_weight < 0 or self.dist_min_count < 1:
@@ -79,6 +92,9 @@ class XCalibrationTables:
     coarse: Tensor
     center_band: Tensor
     three_point_mask: Tensor
+    y_tids: Tensor
+    tid_to_y_bin: Tensor
+    floor_y_mask: Tensor
 
 
 def build_x_center_band_mask(x_values: Sequence[float], half_width: float = 0.15) -> Tensor:
@@ -121,12 +137,18 @@ def build_x_calibration_tables(
     lookup = torch.full((vocab.vocab_size,), -1, dtype=torch.long)
     lookup[tids] = torch.arange(n)
     x_values = [tok.dequantize_x(i) for i in range(n)]
+    ny = tok.cfg.num_y_bins
+    yt = torch.tensor([vocab.token_to_id[f"Y_{i}"] for i in range(ny)])
+    yl = torch.full_like(lookup, -1)
+    yl[yt] = torch.arange(ny)
+    floor = torch.tensor([tok.dequantize_y(i) <= cfg.floor_y_thresh + 1e-6 for i in range(ny)],
+                         device=device, dtype=torch.float32)
     return XCalibrationTables(
         vocab.token_to_id["ARCTAP"], tids.to(device), lookup.to(device),
         build_x_gaussian_kernel(n, cfg.smooth_eps, cfg.smooth_sigma).to(device),
         build_x_coarse_bin_matrix(x_values).to(device),
         build_x_center_band_mask(x_values).to(device),
-        build_x_three_point_mask(x_values).to(device),
+        build_x_three_point_mask(x_values).to(device), yt.to(device), yl.to(device), floor,
     )
 
 
@@ -403,6 +425,8 @@ def build_lag1_same_copy_targets(
     including any bar-level synthetic repeat corruption) and matches against supervised target
     placements in `labels` at bar `b` and identical tick `pos`. Strictly mirror-equivariant.
     """
+    if labels.ndim != 1 or labels.shape != dec_in.shape or labels.shape != dec_seg.shape:
+        raise ValueError("Expected aligned decoder tokens, segments and labels")
     L = int(len(dec_in))
     group = np.zeros(L, dtype=np.int8)
     same_bits = np.zeros(L, dtype=np.uint8)
@@ -865,6 +889,8 @@ def build_subbar_loop_targets(
 
     Mirror-equivariant and includes symmetric patterns (does NOT skip doubles or symmetric arcs).
     """
+    if labels.ndim != 1 or labels.shape != dec_in.shape or labels.shape != dec_seg.shape:
+        raise ValueError("Expected aligned decoder tokens, segments and labels")
     L = len(labels)
     group = np.zeros(L, dtype=np.int8)
     target_idx = np.full(L, -1, dtype=np.int16)
@@ -882,8 +908,9 @@ def build_subbar_loop_targets(
 
     cur_bar = -1
     cur_pos = -1
-    # Recent committed single/chord tap history from dec_in: list of (abs_tick, lane_idx_0to3)
-    recent_taps: list[tuple[int, int]] = []
+    # Keep the last three distinct ticks, including chord partners.
+    at_id = vocab.token_to_id["ARCTAP"]
+    recent_taps: dict[int, list[tuple[str, int]]] = {}
     # Active per-color arc coordinate history from dec_in: color -> list of (abs_tick, x_bin)
     arc_hist: dict[int, list[tuple[int, int]]] = {0: [], 1: []}
     pending_arc_kind: str = ""
@@ -903,10 +930,11 @@ def build_subbar_loop_targets(
                 pending_arc_col = -1
             elif cur_bar >= 0 and cur_pos >= 0:
                 abs_tk = cur_bar * 96 + cur_pos
-                if in_tid in tap_map:
-                    recent_taps.append((abs_tk, tap_map[in_tid]))
-                    if len(recent_taps) > 8:
-                        recent_taps.pop(0)
+                if in_tid == at_id or in_tid in tap_map:
+                    event = ("ARCTAP", -1) if in_tid == at_id else ("TAP", tap_map[in_tid])
+                    recent_taps.setdefault(abs_tk, []).append(event)
+                    if len(recent_taps) > 3:
+                        del recent_taps[next(iter(recent_taps))]
                     pending_arc_kind = ""
                 elif in_tid in arc_s_map:
                     c = arc_s_map[in_tid]
@@ -943,17 +971,13 @@ def build_subbar_loop_targets(
         abs_tk = cur_bar * 96 + cur_pos
 
         if lbl in tap_map:
-            # Find the 2 most recent taps at strictly earlier ticks (avoiding same-tick chord partner)
-            prev_distinct: list[tuple[int, int]] = []
-            for tk_p, ln_p in reversed(recent_taps):
-                if tk_p < abs_tk and (not prev_distinct or tk_p < prev_distinct[-1][0]):
-                    prev_distinct.append((tk_p, ln_p))
-                    if len(prev_distinct) == 2:
-                        break
-            if len(prev_distinct) == 2:
-                tk1, ln1 = prev_distinct[0]
-                tk2, ln2 = prev_distinct[1]
-                if (abs_tk - tk2) <= max_gap_ticks and ln1 != ln2:
+            history = [tk for tk in reversed(recent_taps) if tk < abs_tk][:2]
+            if len(history) == 2 and not any(
+                kind == "ARCTAP" for tk in (*history, abs_tk) for kind, _ in recent_taps.get(tk, ())
+            ):
+                tk1, tk2 = history
+                ln1, ln2 = recent_taps[tk1][-1][1], recent_taps[tk2][-1][1]
+                if abs_tk - tk2 <= max_gap_ticks and ln1 != ln2:
                     group[i] = SUBBAR_GROUP_TAP
                     target_idx[i] = ln2
                     y_loop[i] = 1 if tap_map[lbl] == ln2 else 0
@@ -1045,6 +1069,96 @@ def compute_subbar_loop_loss(
         )
 
 
+def build_arctap_fast_single_mask(dec_in, dec_seg, labels, vocab, *, max_gap_ticks=7,
+                                   active_sustain_mask=None):
+    from .dataset import free_point_runs
+    if labels.ndim != 1 or labels.shape != dec_in.shape or dec_seg.shape != labels.shape:
+        raise ValueError("Expected aligned 1D decoder inputs, segments and labels")
+    tokens = labels.copy()
+    tokens[:-1] = dec_in[1:]
+    tokens[dec_seg != 1] = IGNORE_INDEX
+    mask = np.zeros(labels.shape, dtype=bool)
+    for run in free_point_runs(tokens, vocab, active_sustain_mask, max_gap_ticks):
+        if len(run) >= 2:
+            for i, x, _ in run:
+                if x is not None and labels[i+1] == x:
+                    mask[i+1] = True
+    return mask
+
+
+def conditional_arctap_metrics(logits, dec, labels, cfg, tables, fast, bars, chunk_bars=16):
+    if (logits.ndim != 3 or logits.shape[:2] != labels.shape or dec.shape != labels.shape
+            or logits.size(-1) != tables.tid_to_bin.numel() or labels.dtype != torch.long
+            or dec.dtype not in (torch.int32, torch.long)):
+        raise ValueError("Misaligned calibration tensors")
+    if fast is not None and (fast.shape != labels.shape or fast.dtype != torch.bool):
+        raise ValueError("Expected boolean fast mask aligned with labels")
+    if cfg.fast_enabled and fast is None:
+        raise ValueError("Missing arctap_fast_single_mask")
+    zero = logits.new_zeros((), dtype=torch.float32)
+    floor = dist = excess = count = zero
+    if cfg.fast_enabled or cfg.floor_y_excess_weight:
+        if ((labels != IGNORE_INDEX) & ((labels < 0) | (labels >= logits.size(-1)))).any() or (
+            (dec < 0) | (dec >= logits.size(-1))
+        ).any():
+            raise ValueError("Out-of-vocabulary calibration tokens")
+        valid = labels != IGNORE_INDEX
+        if bars is not None:
+            if bars.shape != labels.shape or bars.dtype not in (torch.long, torch.int32):
+                raise ValueError("Invalid token bars")
+            valid = valid & (bars >= 0)
+            chunks = bars.clamp_min(0).long() // (chunk_bars or 16)
+            n = int(chunks.max()) + 1
+        else:
+            chunks = torch.zeros_like(labels)
+            n = 1
+        groups = chunks + torch.arange(len(labels), device=labels.device)[:, None] * n
+        total = n * len(labels)
+        safe = labels.masked_fill(~valid, 0)
+        at = dec == tables.arctap_id
+        minimum = cfg.dist_min_count
+        if cfg.floor_y_excess_weight:
+            y = tables.tid_to_y_bin[safe]
+            prev = F.pad(at[:, :-1], (1, 0), value=False)
+            idx = (valid & prev & (tables.tid_to_bin[dec] >= 0) & (y >= 0)).nonzero(as_tuple=True)
+            if len(idx[0]):
+                probs = logits[idx].float().index_select(1, tables.y_tids).softmax(-1)
+                floor = _chunked_one_sided_excess(
+                    (probs * tables.floor_y_mask).sum(-1), tables.floor_y_mask[y[idx]],
+                    groups[idx], total, minimum)
+        if cfg.fast_enabled:
+            x = tables.tid_to_bin[safe]
+            idx = (valid & at & fast & (x >= 0)).nonzero(as_tuple=True)
+            count = zero.new_tensor(len(idx[0]))
+            if len(idx[0]):
+                sel = logits[idx].float().index_select(1, tables.x_tids)
+                gids = groups[idx]
+                counts = gids.new_zeros(total).scatter_add_(0, gids, torch.ones_like(gids))
+                # Canonicalize each entire chunk, never individual notes. This keeps
+                # softmax and JS reduction order bit-identical under reflection.
+                targets = x[idx]
+                reverse = sel.flip(1)
+                opposite = sel.size(1) - 1 - targets
+                first = (sel != reverse).long().argmax(1, keepdim=True)
+                flip = torch.where(targets != opposite, targets > opposite,
+                                   (sel.gather(1, first) > reverse.gather(1, first)).flatten())
+                asymmetric = (targets != opposite) | (sel != reverse).any(1)
+                order = torch.arange(len(gids), device=gids.device)
+                anchor = gids.new_full((total,), len(gids))
+                anchor.scatter_reduce_(0, gids, order.masked_fill(~asymmetric, len(gids)), "amin")
+                reflect = F.pad(flip, (0, 1))[anchor[gids]]
+                sel = torch.where(reflect[:, None], reverse, sel)
+                targets = torch.where(reflect, opposite, targets)
+                if cfg.fast_single_dist_weight:
+                    dist = _window_js(sel, targets, gids, counts, tables.coarse, minimum)
+                if cfg.fast_single_3pt_excess_weight:
+                    mask = tables.three_point_mask
+                    excess = _chunked_one_sided_excess(
+                        (sel.softmax(-1) * mask).sum(-1), mask[x[idx]], gids, total, minimum)
+    return dict(arctap_floor_y_excess_loss=floor, arctap_fast_single_dist_loss=dist,
+                arctap_fast_single_3pt_excess_loss=excess, arctap_fast_single_count=count)
+
+
 def compute_v4_training_loss(
     logits: Tensor,
     dec_input_ids: Tensor,
@@ -1067,8 +1181,9 @@ def compute_v4_training_loss(
     subbar_cfg: SubbarLoopConfig | None = None,
     subbar_tables: SubbarLoopTables | None = None,
     subbar_targets: dict[str, Tensor] | None = None,
+    arctap_fast_single_mask: Tensor | None = None,
 ) -> tuple[Tensor, dict[str, Tensor]]:
-    """V4/V5 loss: ArcTap X calibration + Arc X/Y 2D Gaussian/JS + Markov center-repeat + local hold + role CE.
+    """Shirabe loss: ArcTap X calibration + Arc X/Y 2D Gaussian/JS + Markov center-repeat + local hold + role CE.
 
     When `chunk_bars > 0` (Shirabe-1 whole-song mode, typically 16), all 5 window-level calibration
     terms (`arctap_x_dist`, `arc_x_dist`, `arc_y_dist`, Markov `center_repeat`, and `local_hold_excess`)
@@ -1080,6 +1195,11 @@ def compute_v4_training_loss(
     if chunk_bars > 0 and tok_bar is None:
         raise ValueError("tok_bar is required when chunk_bars > 0")
 
+    if weights is not None and weights.shape != labels.shape:
+        raise ValueError("Weights must match labels")
+    with torch.autocast(device_type=logits.device.type, enabled=False):
+        conditional = conditional_arctap_metrics(
+            logits, dec_input_ids, labels, x_cal_cfg, x_tables, arctap_fast_single_mask, tok_bar, chunk_bars)
     ce = F.cross_entropy(
         logits.float().transpose(1, 2),
         labels,
@@ -1360,6 +1480,9 @@ def compute_v4_training_loss(
     total = (
         ce_loss
         + x_cal_cfg.dist_weight * at_dist
+        + x_cal_cfg.floor_y_excess_weight * conditional["arctap_floor_y_excess_loss"]
+        + x_cal_cfg.fast_single_dist_weight * conditional["arctap_fast_single_dist_loss"]
+        + x_cal_cfg.fast_single_3pt_excess_weight * conditional["arctap_fast_single_3pt_excess_loss"]
         + x_cal_cfg.three_point_excess_weight * at_3pt_excess
         + x_cal_cfg.center_repeat_weight * center_rep_loss
         + arc_cal_cfg.arc_x_dist_weight * arc_x_dist
@@ -1374,6 +1497,7 @@ def compute_v4_training_loss(
     return total, dict(
         ce_loss=ce_loss,
         arctap_x_dist_loss=at_dist,
+        **conditional,
         arctap_3pt_excess_loss=at_3pt_excess,
         arctap_x_count=at_counts.sum(),
         center_repeat_loss=center_rep_loss,

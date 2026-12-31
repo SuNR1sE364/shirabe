@@ -223,15 +223,18 @@ class ChartPhysicsState:
     dual_arc_rot: DualArcRotationState = field(default_factory=DualArcRotationState)
     # When one arc ends at `end_ms` while the opposite arc's `last_ms < end_ms`, keep a snapshot
     # until the opposite arc advances past `end_ms` so its closing overlap segment stays <= 360 deg.
+    last_dual_arc_end: tuple[int, int, DualArcRotationState] | None = None
     pending_ended_arc_rot: tuple[int, ActiveArcInfo, int, DualArcRotationState] | None = None
 
     def copy(self) -> "ChartPhysicsState":
+        last = self.last_dual_arc_end
         pend = self.pending_ended_arc_rot
         return ChartPhysicsState(
             active_holds=dict(self.active_holds),
             sustain_ids=dict(self.sustain_ids),
             arc_history={k: v.copy() for k, v in self.arc_history.items()},
             dual_arc_rot=self.dual_arc_rot.copy(),
+            last_dual_arc_end=(last[0], last[1], last[2].copy()) if last else None,
             pending_ended_arc_rot=(
                 (pend[0], pend[1].copy(), pend[2], pend[3].copy()) if pend is not None else None
             ),
@@ -258,6 +261,15 @@ class ConstraintVocabTables:
 
     def __init__(self, vocab: WindowVocab):
         self.vocab = vocab
+        self.has_struct_tokens = vocab.has_struct_tokens
+        self.struct_ids = vocab.struct_ids
+        self.struct_id_to_index = vocab.struct_id_to_index
+        self.struct_index_to_id = vocab.struct_index_to_id
+        self.struct_loc_ids = vocab.struct_loc_ids
+        self.struct_new_id = vocab.struct_new_id
+        self.struct_echo_far_id = vocab.struct_echo_far_id
+        self.struct_echo_var_id = vocab.struct_echo_var_id
+        self.echo_min_lag_bars = 16
         self.vocab_size = vocab.vocab_size
         tok = vocab.tokenizer
         self.ticks_per_bar = tok.cfg.ticks_per_bar
@@ -383,10 +395,17 @@ class WindowConstraintState:
         precomputed_next_window_ms: int | None = None,
         sustain_plan: SongSustainPlan | None = None,
         use_role_head: bool = False,
+        echo_min_lag_bars: int | None = None,
+        force_struct_id: int | None = None,
     ):
         if expected_bars <= 0:
             raise ValueError(f"expected_bars must be positive, got {expected_bars}")
         self.tables = tables
+        self.echo_min_lag_bars = tables.echo_min_lag_bars if echo_min_lag_bars is None else echo_min_lag_bars
+        self.force_struct_id = force_struct_id
+        self.struct_history: list[int] = []
+        if force_struct_id is not None and force_struct_id not in tables.struct_ids:
+            raise ValueError(f"Invalid force_struct_id: {force_struct_id}")
         self.grid = grid
         self.start_bar = int(start_bar)
         self.expected_bars = int(expected_bars)
@@ -704,10 +723,33 @@ class WindowConstraintState:
                 return True
         return False
 
-    def _valid_y_bins_for_arc_start(self, color: int, x_bin: int | None) -> np.ndarray:
-        """Return boolean mask over num_y_bins for legal ARC_START_{color} Y coordinates."""
+    def _inherited_dual_arc_rot_for_start(self, color: int, cur_ms: int) -> DualArcRotationState | None:
+        other = self.physics.active_arcs.get(1 - color)
+        if other is None:
+            return None
+        pend = self.physics.pending_ended_arc_rot
+        if pend and pend[0] == color and cur_ms <= pend[2] + 5:
+            rot = pend[3].copy()
+            a0, a1 = (pend[1], other) if color == 0 else (other, pend[1])
+            self._advance_dual_arc_rot(rot, a0, a1, end_cap_ms=pend[2])
+            return rot
+        last = self.physics.last_dual_arc_end
+        if last and cur_ms <= last[color] + 5 and other.start_ms <= last[1 - color] + 5:
+            return last[2].copy()
+        return None
+
+    def _valid_y_bins_for_arc_start(
+        self, color: int, x_bin: int | None, *, enforce_rotation: bool = True,
+    ) -> np.ndarray:
         valid, x_val = self._coordinate_candidates(x_bin)
         cur_ms = self._cur_ms()
+        if enforce_rotation and self.cfg.enforce_physics and (self.cfg.max_dual_arc_rotation_deg or 0) > 0:
+            rot = self._inherited_dual_arc_rot_for_start(color, cur_ms)
+            if rot is not None and rot.last_angle is not None:
+                valid &= self._dual_arc_rotation_allowed_y(
+                    color, x_val, self.tables.y_aff_values, cur_ms,
+                    other=self.physics.active_arcs[1 - color], rot=rot, end_cap_ms=None, starting=True,
+                )
         # Same-color restart within official ConnectArcs bounds (|dt| <= 9ms, |dx| < 0.1, float32(y1)==float32(y2))
         # would merge two distinct arcs into one chain after AFF export.
         end = self.cur_tick_arc_ends.get(color)
@@ -926,19 +968,19 @@ class WindowConstraintState:
         t_lo = max(rot.overlap_start_ms, rot.synced_ms)
         if new_sync < t_lo:
             return
-        if rot.last_angle is not None and new_sync == rot.synced_ms:
-            return
-        ov_lo = rot.overlap_start_ms
-        first_g = ov_lo + ((max(0, t_lo - ov_lo) + 19) // 20) * 20
-        ts_set = set(range(first_g, new_sync + 1, 20))
-        ts_set.add(t_lo)
-        ts_set.add(new_sync)
-        for seg_arr in (a0.recent_segs, a1.recent_segs):
-            for s_ms, e_ms, *_ in seg_arr:
-                if t_lo <= s_ms <= new_sync:
-                    ts_set.add(s_ms)
-                if t_lo <= e_ms <= new_sync:
-                    ts_set.add(e_ms)
+        ts_set = set()
+        if rot.last_angle is None or new_sync != rot.synced_ms:
+            ov_lo = rot.overlap_start_ms
+            first_g = ov_lo + ((max(0, t_lo - ov_lo) + 19) // 20) * 20
+            ts_set = set(range(first_g, new_sync + 1, 20))
+            ts_set.add(t_lo)
+            ts_set.add(new_sync)
+            for seg_arr in (a0.recent_segs, a1.recent_segs):
+                for s_ms, e_ms, *_ in seg_arr:
+                    if t_lo <= s_ms <= new_sync:
+                        ts_set.add(s_ms)
+                    if t_lo <= e_ms <= new_sync:
+                        ts_set.add(e_ms)
         min_dist = DUAL_ARC_ROTATION_MIN_DIST
         for t in sorted(ts_set):
             p0 = self._eval_active_arc_at(a0, float(t))
@@ -1005,10 +1047,10 @@ class WindowConstraintState:
         other: ActiveArcInfo,
         rot: DualArcRotationState,
         end_cap_ms: int | None,
+        starting: bool = False,
     ) -> np.ndarray:
         """Vectorized mask over y2_vals rejecting moves (timed or 0ms snap) that push dual-arc rotation > max_deg."""
         shape = np.broadcast_shapes(np.shape(x2), y2_vals.shape)
-        info = self.physics.active_arcs[color]
         # 5 deg lookahead margin accounts for alternating blue/red segment ordering vs synced validation
         max_rad = math.radians(max(1.0, float(self.cfg.max_dual_arc_rotation_deg) - 5.0))
         if rot.last_angle is not None:
@@ -1018,13 +1060,6 @@ class WindowConstraintState:
             if cur_span > max_rad:
                 max_rad = min(hard_rad, cur_span + 1e-6)
         min_dist2 = DUAL_ARC_ROTATION_MIN_DIST ** 2
-
-        overlap_lo = rot.overlap_start_ms if rot.overlap_start_ms > -10**8 else max(info.start_ms, other.start_ms)
-        t_lo = max(overlap_lo, rot.synced_ms)
-        t_hi = min(cur_ms, end_cap_ms) if end_cap_ms is not None else cur_ms
-
-        x1 = float(self.tables.x_aff_values[info.x_bin])
-        y1 = float(self.tables.y_aff_values[info.y_bin])
 
         initialized = rot.last_angle is not None
         cur_ang = np.full(shape, rot.last_angle if initialized else 0.0, dtype=np.float64)
@@ -1045,6 +1080,22 @@ class WindowConstraintState:
             np.copyto(cur_ang, updated, where=good)
             np.minimum(min_ang, cur_ang, out=min_ang, where=good)
             np.maximum(max_ang, cur_ang, out=max_ang, where=good)
+
+        if starting:
+            if other.last_ms == cur_ms:
+                ox, oy = self.tables.x_aff_values[other.x_bin], self.tables.y_aff_values[other.y_bin]
+            else:
+                ox, oy = self._eval_active_arc_at(other, float(cur_ms))
+            _step_vec(sign * (x2 - ox), sign * (y2_vals - oy))
+            return (max_ang - min_ang) <= max_rad
+
+        info = self.physics.active_arcs[color]
+        overlap_lo = rot.overlap_start_ms if rot.overlap_start_ms > -10**8 else max(info.start_ms, other.start_ms)
+        t_lo = max(overlap_lo, rot.synced_ms)
+        t_hi = min(cur_ms, end_cap_ms) if end_cap_ms is not None else cur_ms
+
+        x1 = float(self.tables.x_aff_values[info.x_bin])
+        y1 = float(self.tables.y_aff_values[info.y_bin])
 
         if cur_ms > info.last_ms and t_hi > t_lo:
             seg_span = float(max(1, cur_ms - info.last_ms))
@@ -1322,7 +1373,7 @@ class WindowConstraintState:
         needs_pos: bool,
     ) -> int:
         """Minimum remaining steps required from a READY state to emit all closures, remaining BARs, and EOS."""
-        base_tail = (bars_needed + 1) if self.cfg.enforce_bar_count else 1
+        base_tail = (bars_needed * self.bar_cost + 1) if self.cfg.enforce_bar_count else 1
         if not self.must_close_before_eos:
             return base_tail
         close_toks = n_holds + n_moved_arcs + 5 * n_unmoved_arcs
@@ -1376,19 +1427,34 @@ class WindowConstraintState:
 
         if self.expect == "ARC_START_X":
             mask = np.zeros(tb.vocab_size, dtype=bool)
-            self._pending_xy = self._valid_y_bins_for_arc_start(self.pending_color, None)
-            mask[tb.x_bin_to_tid] = self._pending_xy.any(axis=1)
-            if not mask.any():
-                raise ValueError(f"No legal ArcStart X coordinate: {self.get_diagnostics()}")
-            return mask
+            for rotation in (True, False):
+                self._pending_xy = self._valid_y_bins_for_arc_start(
+                    self.pending_color, None, enforce_rotation=rotation,
+                )
+                mask[tb.x_bin_to_tid] = self._pending_xy.any(axis=1)
+                if mask.any():
+                    self._pending_arc_rot_relaxed = not rotation
+                    self._xy_relaxation = (False, not rotation)
+                    return mask
+            raise ValueError(f"No legal ArcStart X coordinate: {self.get_diagnostics()}")
 
         if self.expect == "ARC_START_Y":
-            valid_y = (self._pending_xy[self.pending_x_bin] if self._pending_xy is not None
-                       else self._valid_y_bins_for_arc_start(self.pending_color, self.pending_x_bin))
+            relaxed = self._pending_arc_rot_relaxed
+            if self._pending_xy is not None and self._xy_relaxation == (False, relaxed):
+                valid_y = self._pending_xy[self.pending_x_bin]
+            else:
+                valid_y = self._valid_y_bins_for_arc_start(
+                    self.pending_color, self.pending_x_bin, enforce_rotation=not relaxed,
+                )
+            if not valid_y.any() and not relaxed:
+                valid_y = self._valid_y_bins_for_arc_start(
+                    self.pending_color, self.pending_x_bin, enforce_rotation=False,
+                )
+                self._pending_arc_rot_relaxed = True
+            if not valid_y.any():
+                raise ValueError("No legal ArcStart Y coordinate")
             mask = np.zeros(tb.vocab_size, dtype=bool)
             mask[tb.y_bin_to_tid[valid_y]] = True
-            if not mask.any():
-                raise ValueError("No legal ArcStart Y coordinate")
             return mask
 
         if self.expect == "ARC_MOVE_X":
@@ -1739,13 +1805,34 @@ class WindowConstraintState:
                 n_unmoved_arcs + n_moved_arcs,
                 bool(has_open_to_close),
             )
-            if self._fits_budget(steps_remaining, 1, bar_tail_after) and not block_exit_for_close:
+            if self._fits_budget(steps_remaining, self.bar_cost, bar_tail_after) and not block_exit_for_close:
                 mask[tb.bar_id] = True
 
         # EOS: allowed only once all expected_bars have been emitted
         if (not self.cfg.enforce_bar_count) or (self.bars_emitted >= self.expected_bars):
             if not block_exit_for_close:
                 mask[tb.eos_id] = True
+
+    @property
+    def bar_cost(self) -> int:
+        return 1 + int(self.tables.has_struct_tokens)
+
+    def _struct_mask(self) -> np.ndarray:
+        tb = self.tables
+        mask = np.zeros(tb.vocab_size, dtype=bool)
+        mask[list(tb.struct_ids)] = True
+        b = self.start_bar + self.bars_emitted - 1
+        if b < self.echo_min_lag_bars:
+            mask[tb.struct_echo_far_id] = False
+        for lag, tid in tb.struct_loc_ids.items():
+            if b < lag or self.struct_history[-lag:] == [tid] * lag:
+                mask[tid] = False
+        if self.force_struct_id is not None:
+            if not mask[self.force_struct_id]:
+                raise ValueError(f"Illegal forced STRUCT {self.force_struct_id} at bar {b}")
+            mask[:] = False
+            mask[self.force_struct_id] = True
+        return mask
 
     def get_allowed_mask(self, steps_remaining: int) -> np.ndarray:
         """Compute boolean mask of shape (vocab_size,) of legal next token IDs."""
@@ -1760,7 +1847,14 @@ class WindowConstraintState:
             mask[tb.eos_id] = True
             return mask
 
-        if not self.cfg.enforce_syntax and not self.cfg.enforce_bar_count and not self.cfg.enforce_physics:
+        if tb.has_struct_tokens and self.expect in ("NEED_BAR", "NEED_STRUCT"):
+            need = (self.expected_bars - self.bars_emitted) * self.bar_cost + 1 + int(self.expect == "NEED_STRUCT")
+            if steps_remaining < need:
+                raise ValueError(f"Insufficient budget: remaining={steps_remaining}, need={need}")
+            if self.expect == "NEED_STRUCT":
+                return self._struct_mask()
+
+        if not tb.has_struct_tokens and not self.cfg.enforce_syntax and not self.cfg.enforce_bar_count and not self.cfg.enforce_physics:
             return tb.vocab.target_allowed_mask.copy()
 
         # 1. Mandatory start-of-window BAR
@@ -1775,7 +1869,7 @@ class WindowConstraintState:
 
         # 3. READY state: choose between events at current POS, advancing POS, BAR, or EOS
         bars_needed = max(0, self.expected_bars - self.bars_emitted) if self.cfg.enforce_bar_count else 0
-        base_tail = (bars_needed + 1) if self.cfg.enforce_bar_count else 1
+        base_tail = (bars_needed * self.bar_cost + 1) if self.cfg.enforce_bar_count else 1
 
         b_idx = min(max(0, self.bars_emitted - 1), self.expected_bars - 1)
         min_valid_pos = int(self._bar_min_valid_pos[b_idx])
@@ -1895,6 +1989,8 @@ class WindowConstraintState:
                 raise ValueError(f"Expected ARC_START_Y token, got token_id={tid} ({tb.vocab.id_to_token[tid]!r})")
             y_bin = tb.tid_to_y_bin[tid]
             cur_ms = self._cur_ms()
+            inherited = self._inherited_dual_arc_rot_for_start(self.pending_color, cur_ms)
+            self._pending_arc_rot_relaxed = False
             self.physics.active_arcs[self.pending_color] = ActiveArcInfo(
                 last_ms=cur_ms,
                 x_bin=self.pending_x_bin,
@@ -1907,14 +2003,14 @@ class WindowConstraintState:
                 start_ms=cur_ms,
                 last_tick=self._cur_tick(),
             )
-            if len(self.physics.active_arcs) == 2:
-                pend = self.physics.pending_ended_arc_rot
-                # Validator merges same-color arcs with gap <= 5 ms into one continuous overlap.
-                if pend is not None and pend[0] == self.pending_color and cur_ms <= pend[2] + 5:
-                    self.physics.dual_arc_rot = pend[3].copy()
-                    self.physics.pending_ended_arc_rot = None
-                else:
-                    self.physics.dual_arc_rot = DualArcRotationState(overlap_start_ms=cur_ms)
+            if len(self.physics.active_arcs) == 1:
+                last = self.physics.last_dual_arc_end
+                if last and cur_ms > last[self.pending_color] + 5:
+                    self.physics.last_dual_arc_end = None
+            else:
+                self.physics.dual_arc_rot = inherited or DualArcRotationState(overlap_start_ms=cur_ms)
+                self.physics.pending_ended_arc_rot = None
+                self.physics.last_dual_arc_end = None
                 self._sync_dual_arc_rotation()
             self.cur_tick_arc_started.add(self.pending_color)
             self.cur_tick_arc_starts[self.pending_color] = (
@@ -1923,6 +2019,7 @@ class WindowConstraintState:
             )
             self.cur_tick_arc_moved.discard(self.pending_color)
             self.events_at_cur_pos += 1
+            self._pending_arc_rot_relaxed = False
             self.expect = "READY"
             return
 
@@ -2019,7 +2116,7 @@ class WindowConstraintState:
             self.bars_emitted += 1
             self.last_pos = -1
             self._reset_cur_pos_state()
-            self.expect = "READY"
+            self.expect = "NEED_STRUCT" if tb.has_struct_tokens else "READY"
             return
 
         if tid in tb.tid_to_pos:
@@ -2104,7 +2201,16 @@ class WindowConstraintState:
                     self.physics.pending_ended_arc_rot = (
                         color, ended.copy(), cur_ms, self.physics.dual_arc_rot.copy()
                     )
+                    self.physics.last_dual_arc_end = None
                 else:
+                    pend = self.physics.pending_ended_arc_rot
+                    self.physics.last_dual_arc_end = None
+                    if pend and pend[0] == other_col and cur_ms <= pend[2] + 5:
+                        rot = pend[3].copy()
+                        a0, a1 = (ended, pend[1]) if color == 0 else (pend[1], ended)
+                        self._advance_dual_arc_rot(rot, a0, a1, end_cap_ms=min(cur_ms, pend[2]))
+                        times = (cur_ms, pend[2]) if color == 0 else (pend[2], cur_ms)
+                        self.physics.last_dual_arc_end = (*times, rot)
                     self.physics.pending_ended_arc_rot = None
                 self.physics.dual_arc_rot = DualArcRotationState()
             self.cur_tick_arc_moved.discard(color)
@@ -2125,6 +2231,14 @@ class WindowConstraintState:
         tb = self.tables
         tid = int(token_id)
 
+        if self.expect == "NEED_STRUCT":
+            if not 0 <= tid < tb.vocab_size or not self._struct_mask()[tid]:
+                raise ValueError(f"Illegal STRUCT token {tid}")
+            self.struct_history.append(tid)
+            self.expect = "READY"
+            return
+        if tid in tb.struct_ids:
+            raise ValueError("Unexpected STRUCT token")
         if tid != tb.bar_id and tid != tb.eos_id and 1 <= self.bars_emitted <= self.expected_bars:
             self.per_bar_token_counts[self.bars_emitted - 1] += 1
 

@@ -1,4 +1,4 @@
-"""Cache predicted sustain plans for placement training."""
+"""Offline cache of Sustain Planner V1/V2 predicted SongSustainPlans for Phase 3 adaptation."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from safetensors import safe_open
 import torch
 from tqdm import tqdm
 
-from shirabe import CHECKPOINT_DIR
+from shirabe.rhythm_plan import fuse_audio_onsets
 from shirabe.beat_grid import BeatGrid
 from shirabe.sustain_plan import SongSustainPlan
 from shirabe.sustain_planner import (
@@ -23,13 +23,14 @@ from shirabe.sustain_planner import (
     SustainPlannerModel,
     sample_sustain_plan,
 )
-from shirabe.cli.train_sustain_planner import load_planner_charts
+from scripts.train_sustain_planner import load_planner_charts
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Cache predicted SongSustainPlans across corpus splits.")
-    parser.add_argument("--checkpoint", type=Path, default=CHECKPOINT_DIR / "planner.pt")
-    parser.add_argument("--out-dir", type=Path, help="Predicted plans directory")
+    parser.add_argument("--fuse-onsets", action="store_true", help="Fuse high-similarity bars on the 96-tick grid")
+    parser.add_argument("--checkpoint", type=Path, default=Path("checkpoints/v4_planner_m3_joint/best.pt"))
+    parser.add_argument("--out-dir", type=Path, help="Defaults to predicted_plans (S2) or predicted_plans_base")
     parser.add_argument("--splits", type=str, default="train,val")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--start-temp", type=float, default=0.85)
@@ -37,8 +38,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--kind-temp", type=float, default=0.80)
     parser.add_argument("--end-temp", type=float, default=0.85)
     parser.add_argument("--end-top-p", type=float, default=0.90)
-    parser.add_argument("--stop-bias", type=float, default=2.0)
-    parser.add_argument("--hold-bias", type=float, default=0.25)
+    parser.add_argument("--stop-bias", type=float, default=0.0)
+    parser.add_argument("--hold-bias", type=float, default=0.0)
     parser.add_argument("--refine-threshold", type=float, default=0.50)
     parser.add_argument("--max-pct-over-5ms", type=float, default=5.0)
     parser.add_argument("--overwrite", action="store_true")
@@ -46,7 +47,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--processed-dir", type=Path, default=Path("data/processed"))
     parser.add_argument("--features-dir", type=Path, default=Path("data/features"))
     parser.add_argument("--sustain-dir", type=Path, default=Path("data/processed/sustain"))
-    parser.add_argument("--rhythm-cache-dir", type=Path, default=Path("data/processed/rhythm"))
+    parser.add_argument("--rhythm-cache-dir", type=Path, default=Path("data/processed/rhythm_v3"))
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     return parser.parse_args()
 
@@ -59,12 +60,13 @@ def main() -> None:
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
 
-    ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+    ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     mcfg = SustainPlannerConfig.from_dict(ckpt["model_config"])
-    if mcfg.variant != "S2":
-        raise ValueError("Expected a Shirabe-1 S2 planner checkpoint")
+    is_v2 = mcfg.variant != "v1"
+    if args.fuse_onsets and args.out_dir is None:
+        raise ValueError("Use a separate --out-dir for fused plans")
     if args.out_dir is None:
-        args.out_dir = args.processed_dir / "predicted_plans"
+        args.out_dir = args.processed_dir / ("predicted_plans" if is_v2 else "predicted_plans_base")
     model = SustainPlannerModel(mcfg).to(dev).eval()
     model.load_weights_from_checkpoint(ckpt, allow_missing_decoder=False)
 
@@ -96,16 +98,19 @@ def main() -> None:
     )
 
     sha = hashlib.sha256(args.checkpoint.read_bytes()).hexdigest()
-    # Write before the first chart so interrupted runs can resume without mixing weights or seeds.
-    signature = {"checkpoint_sha256": sha, "sampling": asdict(scfg)}
-    signature_path = args.out_dir / "planner_signature.json"
-    if signature_path.exists():
-        if json.loads(signature_path.read_text(encoding="utf-8")) != signature:
-            raise ValueError(f"Planner weights or sampling parameters changed. Use a separate --out-dir: {args.out_dir}")
-    elif any(args.out_dir.glob("*.plan.json")):
-        raise ValueError(f"Existing plans have no V2 signature: {args.out_dir}")
-    else:
-        signature_path.write_text(json.dumps(signature, indent=2), encoding="utf-8")
+    if is_v2:
+        # Write before the first chart so interrupted runs can resume without mixing weights or seeds.
+        signature = {"checkpoint_sha256": sha, "sampling": asdict(scfg)}
+        if args.fuse_onsets:
+            signature["fusion"] = "grid96-v1"
+        signature_path = args.out_dir / "planner_signature.json"
+        if signature_path.exists():
+            if json.loads(signature_path.read_text(encoding="utf-8")) != signature:
+                raise ValueError(f"Planner weights or sampling parameters changed. Use a separate --out-dir: {args.out_dir}")
+        elif any(args.out_dir.glob("*.plan.json")):
+            raise ValueError(f"Existing plans have no V2 signature: {args.out_dir}")
+        else:
+            signature_path.write_text(json.dumps(signature, indent=2), encoding="utf-8")
     t0 = time.perf_counter()
     generated = 0
     skipped = 0
@@ -114,11 +119,12 @@ def main() -> None:
     for ch in tqdm(charts, desc="Caching P2 plans"):
         out_path = args.out_dir / f"{ch.chart_key}.plan.json"
         if not args.overwrite and out_path.is_file() and out_path.stat().st_size > 0:
-            cached = SongSustainPlan.load(out_path)
-            if cached.grid_sig != ch.grid_sig or cached.num_ticks != ch.num_bars * 96:
-                raise ValueError(f"Cached plan grid mismatch: {out_path}")
-            total_arcs += sum(e.kind == "arc" for e in cached.events)
-            total_holds += sum(e.kind == "hold" for e in cached.events)
+            if is_v2:
+                cached = SongSustainPlan.load(out_path)
+                if cached.grid_sig != ch.grid_sig or cached.num_ticks != ch.num_bars * 96:
+                    raise ValueError(f"Cached plan grid mismatch: {out_path}")
+                total_arcs += sum(e.kind == "arc" for e in cached.events)
+                total_holds += sum(e.kind == "hold" for e in cached.events)
             skipped += 1
             continue
         gt_plan = SongSustainPlan.load(ch.plan_path)
@@ -131,6 +137,8 @@ def main() -> None:
             r8 = rd["aligned"][:n]
             ra = rd["available"][:n]
             oh = rd["hard"][:n]
+            if args.fuse_onsets:
+                r8, oh = fuse_audio_onsets(r8, ra, oh, float(rd["threshold"]), ac, me, mt, gt_plan.invalid)
         grid = BeatGrid.from_segments_dicts(ch.grid_segments)
         pred_plan, diag = sample_sustain_plan(
             model,
@@ -148,11 +156,11 @@ def main() -> None:
             rhythm_ref=gt_plan.rhythm_ref,
             invalid=gt_plan.invalid,
             min_chart_ms=max(0, -ch.audio_offset),
-            max_chart_ms=int(round(ch.audio_duration_sec * 1000)) - ch.audio_offset,
+            max_chart_ms=int(round(ch.audio_duration_sec * 1000)) - ch.audio_offset if is_v2 else None,
             sampling_cfg=scfg,
             device=dev,
         )
-        if diag["hit_max_events"]:
+        if is_v2 and diag["hit_max_events"]:
             raise RuntimeError(f"Truncated V2 plan: {ch.chart_key}, seed={scfg.seed}")
         tmp_path = out_path.with_suffix(".tmp")
         pred_plan.save(tmp_path)

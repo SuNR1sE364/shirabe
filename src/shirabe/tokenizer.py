@@ -408,7 +408,8 @@ class ArcaeaTokenizer:
         audio_offset: int = 0,
     ) -> CleanChart:
         """Decode token sequence back into a CleanChart."""
-        toks = [self.id_to_token[i] for i in token_ids]
+        # WindowVocab appends STRUCT after the 350 legacy tokens.
+        toks = [self.id_to_token[i] for i in token_ids if not 350 <= i < 357]
         taps: list[CleanTap] = []
         holds: list[CleanHold] = []
         arctaps: list[CleanArcTap] = []

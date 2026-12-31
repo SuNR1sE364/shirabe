@@ -34,7 +34,7 @@ from shirabe.anti_snowball import AntiSnowballConfig
 from shirabe.cleaner import clean_chart as clean_aff
 from shirabe.pattern_metrics import analyze_sustains
 from shirabe.rhythm_guided_decoding import RhythmGuidanceConfig
-from shirabe.rhythm_plan import SongRhythmPlan, align_rhythm_raw_to_grid, onset_ticks, run_rhythm_v3_raw
+from shirabe.rhythm_plan import SongRhythmPlan, align_rhythm_raw_to_grid, fuse_audio_onsets, onset_ticks, run_rhythm_v3_raw
 from shirabe.sustain_check import check_sustains
 from shirabe.sustain_plan import SongSustainPlan
 from shirabe.sustain_planner import (
@@ -71,7 +71,14 @@ from shirabe.tokenizer import ArcaeaTokenizer, TokenizerConfig, clean_chart_to_a
 
 def parse_args(argv=None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Generate an Arcaea .aff chart with Shirabe-1."
+        description="Generate an Arcaea .aff chart with Shirabe-1.1."
+    )
+    parser.add_argument("--force-struct", metavar="STRUCT_TOKEN_NAME")
+    parser.add_argument(
+        "--fuse-onsets",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Fuse high-similarity bars on the 96-tick grid (default: enabled for fresh planner runs, disabled with --sustain-plan; pass --no-fuse-onsets to disable)",
     )
     parser.add_argument("audio", type=Path, help="Input audio file (FLAC/MP3/OGG/WAV)")
     parser.add_argument(
@@ -85,12 +92,12 @@ def parse_args(argv=None) -> argparse.Namespace:
         "--checkpoint",
         type=Path,
         default=CHECKPOINT_DIR / "placement.pt",
-        help="Shirabe-1 placement checkpoint",
+        help="Shirabe placement checkpoint (default: Shirabe-1.1)",
     )
     parser.add_argument(
         "--config",
         type=Path,
-        default=CONFIG_DIR / "Shirabe-1.yaml",
+        default=CONFIG_DIR / "Shirabe-1.1.yaml",
         help="Path to the model configuration",
     )
     parser.add_argument(
@@ -161,7 +168,7 @@ def parse_args(argv=None) -> argparse.Namespace:
         "--planner-checkpoint",
         type=Path,
         default=CHECKPOINT_DIR / "planner.pt",
-        help="Shirabe-1 sustain planner checkpoint",
+        help="Shirabe sustain planner checkpoint (default: Shirabe-1.1)",
     )
     parser.add_argument(
         "--sustain-plan",
@@ -181,8 +188,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--planner-kind-temp", type=float, default=0.80)
     parser.add_argument("--planner-end-temp", type=float, default=0.85)
     parser.add_argument("--planner-end-top-p", type=float, default=0.90)
-    parser.add_argument("--planner-stop-bias", type=float, default=2.0, help="Sustain Planner STOP logit bias")
-    parser.add_argument("--planner-hold-bias", type=float, default=0.25, help="Sustain Planner HOLD logit bias")
+    parser.add_argument("--planner-stop-bias", type=float, default=0.0, help="Sustain Planner STOP logit bias (default: 0.0 for Shirabe-1.1; pass 2.0 for Shirabe-1)")
+    parser.add_argument("--planner-hold-bias", type=float, default=0.0, help="Sustain Planner HOLD logit bias (default: 0.0 for Shirabe-1.1; pass 0.25 for Shirabe-1)")
     parser.add_argument("--planner-refine-threshold", type=float, default=0.50)
     parser.add_argument(
         "--planner-max-single-pass-bars",
@@ -237,13 +244,17 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--rhythm-checkpoint", type=Path, default=CHECKPOINT_DIR / "rhythm.pt")
     parser.add_argument("--rhythm-density", type=float, default=1.)
     parser.add_argument("--rhythm-threshold", type=float)
+    parser.add_argument("--disable-local-echo", action="store_true", help="Disable local Echo branch in Shirabe-1.1")
     parser.add_argument(
         "--place-temp",
         type=float,
-        default=0.90,
-        help="Echo-protected decoupled placement temperature on non-echo bars (default: 0.90; <= 0 disables)",
+        default=0.0,
+        help="Echo-protected decoupled placement temperature on non-echo bars (default: 0.0 / disabled for Shirabe-1.1; pass 0.90 for Shirabe-1)",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.fuse_onsets is None:
+        args.fuse_onsets = args.sustain_plan is None
+    return args
 
 
 def resolve_device_and_amp(device_arg: str, precision: str) -> tuple[torch.device, torch.dtype | None]:
@@ -480,17 +491,22 @@ def generate(argv, *, chart_only: bool) -> dict | AffChart:
     # 4. Load trained ShirabeModel & verify vocabulary exact match
     ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
     tokenizer = build_tokenizer_from_yaml(cfg)
-    vocab = WindowVocab(tokenizer)
+    mcfg = ModelConfig.from_dict(ckpt["model_config"])
+    vocab = WindowVocab.for_model_config(mcfg, tokenizer)
+    force_struct_id = None
+    if args.force_struct is not None:
+        force_struct_id = vocab.token_to_id.get(args.force_struct)
+        if force_struct_id not in vocab.struct_ids:
+            raise ValueError(f"Invalid STRUCT token for checkpoint: {args.force_struct}")
     ckpt_vocab = ckpt.get("vocab_tokens")
     if ckpt_vocab is not None and list(ckpt_vocab) != vocab.id_to_token:
         raise ValueError("Checkpoint vocabulary does not match current WindowVocab!")
 
-    mcfg = ModelConfig.from_dict(ckpt["model_config"])
     if not (
-        mcfg.whole_song_v5 and mcfg.v5_enable_global_enc
+        mcfg.whole_song and mcfg.enable_global_enc
         and mcfg.rhythm_conditioned and mcfg.sustain_conditioned
     ):
-        raise ValueError("Expected a Shirabe-1 whole-song placement checkpoint")
+        raise ValueError("Expected a Shirabe whole-song placement checkpoint")
     soft_hints = mcfg.resolve_soft_hints(None)
     wcfg = WindowConfig(**ckpt["window_config"])
     planner_diag: dict[str, Any] | None = None
@@ -509,6 +525,13 @@ def generate(argv, *, chart_only: bool) -> dict | AffChart:
         tick_shift=0,
         duration_ms=dense.audio_duration_sec * 1000.0,
     )
+    if args.fuse_onsets:
+        if args.sustain_plan:
+            raise ValueError("--fuse-onsets requires a fresh planner run")
+        r8, orig_hard = fuse_audio_onsets(
+            r8, r_avail, orig_hard, raw["threshold"], aligned.acoustic, aligned.mert, aligned.meta
+        )
+        np.savez_compressed(output_dir / "fused_grid.npz", aligned=r8, hard=orig_hard)
     raw_onset_scores = r8[:, 0].astype(np.float32)
     assert base_song.prediction is not None
     (output_dir / "plan.json").write_text(
@@ -535,7 +558,7 @@ def generate(argv, *, chart_only: bool) -> dict | AffChart:
         p_ckpt = torch.load(args.planner_checkpoint, map_location="cpu", weights_only=True)
         pcfg = SustainPlannerConfig.from_dict(p_ckpt["model_config"])
         if pcfg.variant != "S2":
-            raise ValueError("Expected a Shirabe-1 S2 planner checkpoint")
+            raise ValueError("Expected a Shirabe S2 planner checkpoint")
         planner = SustainPlannerModel(pcfg).to(device).eval()
         planner.load_weights_from_checkpoint(p_ckpt, allow_missing_decoder=False)
         scfg = PlannerSamplingConfig(
@@ -642,7 +665,7 @@ def generate(argv, *, chart_only: bool) -> dict | AffChart:
     print(
         f"[Stage 4] Decoding      : Constrained (syntax + exact_bars + physics + "
         f"max_hands={constraints.max_hands} + max_chart_ms={constraints.max_chart_ms}) | "
-        "Shirabe-1 whole-song | "
+        f"{MODEL_NAME} whole-song | "
         f"temp={args.temperature} top_p={args.top_p} placement_seed={placement_seed}"
         + (
             f" plan_seed={plan_seed if args.sustain_plan is None else 'file'}"
@@ -669,6 +692,7 @@ def generate(argv, *, chart_only: bool) -> dict | AffChart:
         tick_shift=0,
         fallback_bpm=tempo_res.primary_bpm,
         max_new_tokens=eff_max_new_tokens,
+        force_struct_id=force_struct_id,
         temperature=args.temperature,
         top_p=args.top_p,
         amp_dtype=amp_dtype,
@@ -682,13 +706,14 @@ def generate(argv, *, chart_only: bool) -> dict | AffChart:
         clip_bars=clip_bars,
         sustain_plan=sustain_plan,
         raw_onset_scores=raw_onset_scores,
+        disable_local_echo=bool(args.disable_local_echo),
         dynamic_budget=(args.max_new_tokens is None),
         anti_snowball=(
             AntiSnowballConfig.decoupled_place_calibration(
                 base_temperature=float(args.temperature),
                 place_temp=float(args.place_temp),
                 arc_geom_temp=float(args.place_temp),
-                long_echo_min_lag=max(16, int(mcfg.v5_echo_min_lag_bars)),
+                long_echo_min_lag=max(16, int(mcfg.echo_min_lag_bars)),
                 enable_lag1_penalties=bool(args.anti_snowball),
             )
             if (args.place_temp is not None and float(args.place_temp) > 0.0)
@@ -696,7 +721,7 @@ def generate(argv, *, chart_only: bool) -> dict | AffChart:
                 AntiSnowballConfig(
                     enabled=True,
                     base_temperature=float(args.temperature),
-                    long_echo_min_lag=max(16, int(mcfg.v5_echo_min_lag_bars)),
+                    long_echo_min_lag=max(16, int(mcfg.echo_min_lag_bars)),
                 )
                 if args.anti_snowball
                 else None
@@ -856,6 +881,7 @@ def generate(argv, *, chart_only: bool) -> dict | AffChart:
         "postprocess": {**asdict(pseudo3_cfg), **asdict(post)},
         "strict": strict,
         "sustain": sustain_report,
+        "fuse_onsets": args.fuse_onsets,
         "rhythm_conditioned": mcfg.rhythm_conditioned,
         "sustain_conditioned": mcfg.sustain_conditioned,
         "soft_hints": soft_hints,

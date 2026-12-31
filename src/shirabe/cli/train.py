@@ -23,6 +23,7 @@ from shirabe import CONFIG_DIR
 from shirabe.audio_features import ACOUSTIC_DIM, MERT_DIM
 from shirabe.dataset import (
     IGNORE_INDEX,
+    STRUCT_TOKENS,
     ArcaeaWholeSongDataset,
     ArcaeaWindowDataset,
     AugmentationConfig,
@@ -45,6 +46,7 @@ from shirabe.x_calibration import (
     Lag1SameCopyConfig,
     SubbarLoopConfig,
     XCalibrationConfig,
+    conditional_arctap_metrics,
     build_arc_calibration_tables,
     build_lag1_same_copy_tables,
     build_subbar_loop_tables,
@@ -78,7 +80,7 @@ def resolve_amp_dtype(precision: str, device: torch.device) -> torch.dtype | Non
     raise ValueError(f"Unsupported precision: {precision!r}")
 
 
-_V5_GATE_PARAM_SUBSTRINGS = (
+_GATE_PARAM_SUBSTRINGS = (
     ".ssm_bias_proj.",
     ".lag_bias_emb.",
     ".period_bias_proj.",
@@ -88,11 +90,15 @@ _V5_GATE_PARAM_SUBSTRINGS = (
     ".echo_ssm_proj.",
     ".echo_pos_scale",
     ".echo_gate_proj.",
+    ".echo_loc_gate_proj.",
+    ".echo_loc_pos_scale",
+    ".alpha_loc_dir",
+    ".alpha_loc_mir",
     ".global_cross_gate",
     ".cross_global_bias_proj.",
     ".ssm_scale",
 )
-_V5_NEW_PARAM_PREFIXES = (
+_NEW_PARAM_PREFIXES = (
     "macro_summary_proj.",
     "down_24_to_4.",
     "global_enc_layers.",
@@ -102,28 +108,42 @@ _V5_NEW_PARAM_PREFIXES = (
     "rhythm.phrase_bar_emb.",
     "rhythm.song_progress_proj.",
 )
-_V5_NEW_PARAM_SUBSTRINGS = (
+_NEW_PARAM_SUBSTRINGS = (
     ".cross_rel_bar_emb.",
     ".mir_ln.",
     ".mir_down.",
     ".mir_up.",
     ".echo_q.",
     ".echo_k.",
+    ".echo_loc_k.",
+    ".echo_loc_q.",
 )
 
 
-def _is_v5_gate_param(name: str) -> bool:
-    return any(s in name for s in _V5_GATE_PARAM_SUBSTRINGS)
+_LOCAL_GATE_PARAM_SUBSTRINGS = (
+    ".echo_loc_gate_proj.",
+    ".echo_loc_pos_scale",
+    ".alpha_loc_dir",
+    ".alpha_loc_mir",
+)
 
 
-def _is_v5_new_param(name: str) -> bool:
-    return name.startswith(_V5_NEW_PARAM_PREFIXES) or any(s in name for s in _V5_NEW_PARAM_SUBSTRINGS)
+def _is_local_gate_param(name: str) -> bool:
+    return name.startswith(("struct_norm.", "struct_head.")) or any(s in name for s in _LOCAL_GATE_PARAM_SUBSTRINGS)
 
 
-def _collect_v5_gate_stats(model: ShirabeModel) -> dict[str, float]:
-    """Summarize absmax magnitudes of V5 low-dim gates & attention biases for live monitoring."""
+def _is_gate_param(name: str) -> bool:
+    return any(s in name for s in _GATE_PARAM_SUBSTRINGS)
+
+
+def _is_new_param(name: str) -> bool:
+    return name.startswith(_NEW_PARAM_PREFIXES) or any(s in name for s in _NEW_PARAM_SUBSTRINGS)
+
+
+def _collect_gate_stats(model: ShirabeModel) -> dict[str, float]:
+    """Summarize absmax magnitudes of whole-song low-dim gates & attention biases for live monitoring."""
     stats: dict[str, float] = {}
-    if not model.cfg.whole_song_v5:
+    if not model.cfg.whole_song:
         return stats
     with torch.no_grad():
         ssm_vals, pos_vals, lag_vals, dir_vals, mir_vals, essm_vals, epos_vals, gcg_vals = [], [], [], [], [], [], [], []
@@ -144,6 +164,10 @@ def _collect_v5_gate_stats(model: ShirabeModel) -> dict[str, float]:
                 epos_vals.append(float(layer.echo_pos_scale.abs().max().item()))
             if getattr(layer, "global_cross_gate", None) is not None:
                 gcg_vals.append(float(torch.tanh(layer.global_cross_gate).abs().max().item()))
+        for name in ("alpha_loc_dir", "alpha_loc_mir", "echo_loc_pos_scale", "echo_loc_gate_proj"):
+            params = [p for key, p in model.named_parameters() if f".{name}" in key]
+            if params:
+                stats[f"{name}_max"] = round(max(float(p.abs().max()) for p in params), 4)
         if ssm_vals:
             stats["ssm_max"] = round(max(ssm_vals), 4)
         if pos_vals:
@@ -173,9 +197,11 @@ def build_optimizer(
     weight_decay: float,
     *,
     sustain_head_lr_scale: float = 10.0,
-    v5_new_lr_scale: float = 5.0,
-    v5_gate_lr_scale: float = 100.0,
+    new_lr_scale: float = 5.0,
+    gate_lr_scale: float = 100.0,
+    local_gate_lr_scale: float | None = None,
 ) -> torch.optim.AdamW:
+    eff_local_gate_scale = float(gate_lr_scale if local_gate_lr_scale is None else local_gate_lr_scale)
     buckets = {}
     seen = set()
     for name, param in model.named_parameters():
@@ -184,12 +210,15 @@ def build_optimizer(
         seen.add(id(param))
         decay = 0.0 if param.ndim < 2 or "norm" in name or "bias" in name or "emb" in name else weight_decay
         scale = 1.0
-        if model.cfg.whole_song_v5:
-            if _is_v5_gate_param(name):
-                scale = float(v5_gate_lr_scale)
+        if model.cfg.whole_song:
+            if _is_local_gate_param(name):
+                scale = eff_local_gate_scale
                 decay = 0.0
-            elif _is_v5_new_param(name):
-                scale = float(v5_new_lr_scale)
+            elif _is_gate_param(name):
+                scale = float(gate_lr_scale)
+                decay = 0.0
+            elif _is_new_param(name):
+                scale = float(new_lr_scale)
         elif model.cfg.sustain_conditioned:
             if name.startswith(("rhythm.sustain_", "rhythm.melody_", "role_head.")):
                 scale = float(sustain_head_lr_scale)
@@ -210,7 +239,7 @@ def build_optimizer(
     return torch.optim.AdamW(groups, lr=lr, betas=(0.9, 0.98), eps=1e-8, fused=use_fused)
 
 
-def apply_v5_gpu_audio_augment_(
+def apply_gpu_audio_augment_(
     acoustic: torch.Tensor,
     mert: torch.Tensor,
     meta: torch.Tensor,
@@ -274,10 +303,15 @@ def evaluate_teacher_forcing(
     vocab: WindowVocab,
     device: torch.device,
     amp_dtype: torch.dtype | None,
+    calibration=None,
 ) -> dict[str, float]:
     """Evaluate exact unweighted CE loss, perplexity, and per-category token accuracies."""
+    sums = {}
     model.eval()
     pos_lut, note_lut, coord_lut = _build_category_masks(vocab, device)
+    struct_lut = torch.zeros(vocab.vocab_size, dtype=torch.bool, device=device)
+    if vocab.has_struct_tokens:
+        struct_lut[list(vocab.struct_ids)] = True
 
     loss_sum_t = torch.zeros((), dtype=torch.float64, device=device)
     tok_count_t = torch.zeros((), dtype=torch.long, device=device)
@@ -288,6 +322,8 @@ def evaluate_teacher_forcing(
     note_correct_t = torch.zeros((), dtype=torch.long, device=device)
     coord_total_t = torch.zeros((), dtype=torch.long, device=device)
     coord_correct_t = torch.zeros((), dtype=torch.long, device=device)
+    struct_confusion = torch.zeros(49, dtype=torch.long, device=device)
+    struct_correct_t = torch.zeros((), dtype=torch.long, device=device)
 
     use_amp = (amp_dtype is not None) and (device.type == "cuda")
     for batch in loader:
@@ -316,8 +352,18 @@ def evaluate_teacher_forcing(
                 dec_segment_ids=dec_segment_ids,
                 plan=PlanBatch.from_batch(batch, device) if model.cfg.rhythm_conditioned else None,
                 const_ids=const_ids,
+                **({"return_tok_bar": True} if calibration else {}),
             )
 
+        if calibration:
+            logits, bars = logits
+            cfg, tables, chunk = calibration
+            fast = batch["arctap_fast_single_mask"].to(device) if cfg.fast_enabled else None
+            metrics = conditional_arctap_metrics(logits, dec_input_ids, labels, cfg, tables, fast, bars, chunk)
+            for k, value in metrics.items():
+                sums[k] = sums.get(k, 0.) + value
+        if vocab.has_struct_tokens and logits.shape != (*labels.shape, 357):
+            raise ValueError("STRUCT evaluation requires matching labels and 357 logits")
         flat_logits = logits.float().reshape(-1, logits.size(-1))
         flat_labels = labels.reshape(-1)
         valid = flat_labels != IGNORE_INDEX
@@ -332,6 +378,7 @@ def evaluate_teacher_forcing(
         m_pos = pos_lut[v_labels] & valid
         m_note = note_lut[v_labels] & valid
         m_coord = coord_lut[v_labels] & valid
+        m_struct = struct_lut[v_labels] & valid
 
         pos_total_t += m_pos.sum()
         pos_correct_t += (matched & m_pos).sum()
@@ -339,9 +386,24 @@ def evaluate_teacher_forcing(
         note_correct_t += (matched & m_note).sum()
         coord_total_t += m_coord.sum()
         coord_correct_t += (matched & m_coord).sum()
+        if vocab.has_struct_tokens:
+            struct_correct_t += (matched & m_struct).sum()
+            # Keep full-vocabulary accuracy, but diagnose routing among the seven STRUCT choices.
+            pred = flat_logits[:, 350:357].argmax(-1)
+            bins = ((v_labels - 350) * 7 + pred).masked_fill(~m_struct, 0)
+            struct_confusion.scatter_add_(0, bins, m_struct.long())
 
     loss_sum = float(loss_sum_t.item())
-    tok_count, correct_all, pos_total, pos_correct, note_total, note_correct, coord_total, coord_correct = (
+    (
+        tok_count,
+        correct_all,
+        pos_total,
+        pos_correct,
+        note_total,
+        note_correct,
+        coord_total,
+        coord_correct,
+    ) = (
         torch.stack(
             (
                 tok_count_t,
@@ -357,7 +419,8 @@ def evaluate_teacher_forcing(
     )
 
     avg_loss = loss_sum / max(1, tok_count)
-    return {
+    out = {
+        **{"val_"+k: v for k, v in _conditional_summary(sums, len(loader)).items()},
         "val_loss": avg_loss,
         "val_ppl": math.exp(min(20.0, avg_loss)),
         "val_acc": correct_all / max(1, tok_count),
@@ -366,6 +429,19 @@ def evaluate_teacher_forcing(
         "val_acc_coord": coord_correct / max(1, coord_total),
         "val_tokens": float(tok_count),
     }
+    if vocab.has_struct_tokens:
+        cm = struct_confusion.view(7, 7).cpu()
+        totals = cm.sum(1)
+        recalls = cm.diagonal() / totals.clamp_min(1)
+        out["val_acc_struct"] = struct_correct_t.item() / max(1, totals.sum().item())
+        out["val_struct_macro_recall"] = recalls.mean().item()
+        out["val_struct_far_recall"] = recalls[5].item()
+        out["val_struct_loc_recall"] = cm[1:5, 1:5].sum().item() / max(1, totals[1:5].sum().item())
+        for name, recall, count in zip(STRUCT_TOKENS, recalls.tolist(), cm.sum(0).tolist()):
+            key = name.removeprefix("STRUCT_").lower()
+            out[f"val_struct_recall_{key}"] = recall
+            out[f"val_struct_pred_{key}"] = count
+    return out
 
 
 def save_checkpoint_atomic(path: Path, payload: dict[str, Any]) -> None:
@@ -391,12 +467,73 @@ def build_tokenizer_from_yaml(cfg: dict[str, Any]) -> ArcaeaTokenizer:
     return ArcaeaTokenizer(tcfg)
 
 
+def build_x_calibration_config_from_yaml(cfg):
+    tcfg_yaml = cfg["train"]
+    for key in tcfg_yaml:
+        if key.startswith(("arctap_fast_", "arctap_floor_")) and key not in {
+            "arctap_floor_y_excess_weight", "arctap_floor_y_thresh",
+            "arctap_fast_single_dist_weight", "arctap_fast_single_3pt_excess_weight"
+        }:
+            raise ValueError(f"Unknown calibration field {key}")
+    return XCalibrationConfig(
+        floor_y_excess_weight=tcfg_yaml.get("arctap_floor_y_excess_weight", 0.),
+        floor_y_thresh=tcfg_yaml.get("arctap_floor_y_thresh", .05),
+        fast_single_dist_weight=tcfg_yaml.get("arctap_fast_single_dist_weight", 0.),
+        fast_single_3pt_excess_weight=tcfg_yaml.get("arctap_fast_single_3pt_excess_weight", 0.),
+        smooth_eps=float(tcfg_yaml.get("arctap_x_smooth_eps", 0.0)),
+        smooth_sigma=float(tcfg_yaml.get("arctap_x_smooth_sigma", 1.0)),
+        dist_weight=float(tcfg_yaml.get("arctap_x_dist_weight", 0.0)),
+        dist_min_count=int(tcfg_yaml.get("arctap_x_dist_min_count", 4)),
+        center_repeat_weight=float(tcfg_yaml.get("arctap_center_repeat_weight", 0.0)),
+        center_exit_weight=float(tcfg_yaml.get("arctap_center_exit_weight", 1.0)),
+        three_point_excess_weight=float(tcfg_yaml.get("arctap_3pt_excess_weight", 0.0)),
+    )
+
+
+def _conditional_summary(sums, steps):
+    return {k: float(v) / (1 if k.endswith("count") else steps) for k, v in sums.items()}
+
+
+def struct_ce_config(tcfg: dict[str, Any]) -> tuple[float, list[float] | None]:
+    weight = tcfg.get("struct_ce_weight", 0.0)
+    classes = tcfg.get("struct_class_weights")
+    if type(weight) not in (int, float) or not math.isfinite(weight) or weight < 0:
+        raise ValueError("struct_ce_weight must be finite and non-negative")
+    if classes is not None and (
+        not isinstance(classes, list) or len(classes) != 7
+        or any(type(x) not in (int, float) or not math.isfinite(x) or x <= 0 for x in classes)
+    ):
+        raise ValueError("struct_class_weights must contain seven finite positive numbers")
+    return float(weight), classes
+
+
+def struct_ce_loss(logits: torch.Tensor, labels: torch.Tensor, class_weights: torch.Tensor | None):
+    if logits.shape != (*labels.shape, 357) or (class_weights is not None and class_weights.shape != (7,)):
+        raise ValueError("STRUCT CE requires matching labels, 357 logits and seven class weights")
+    mask = (labels >= 350) & (labels < 357)
+    scores = logits[..., 350:357][mask].float()
+    if not scores.numel():  # All bar labels may be masked by invalid ticks or history corruption.
+        return scores.sum()
+    return F.cross_entropy(scores, labels[mask] - 350, weight=class_weights, label_smoothing=0.02)
+
+
 def build_whole_song_config_from_yaml(cfg: dict[str, Any]) -> WholeSongConfig:
     gcfg = cfg.get("grid", {})
     fcfg = cfg.get("features", {})
     wcfg = cfg.get("window", {})
     mcfg = cfg.get("model", {})
     tcfg = cfg.get("train", {})
+    struct_ce_config(tcfg)
+    for key, val in tcfg.items():
+        if key.startswith(("short_sg", "long_sg", "struct_", "bar_repeat_")) and key not in {
+            "struct_ce_weight", "struct_class_weights",
+            "short_sg_weight", "long_sg_weight", "struct_loss_weight", "bar_repeat_overload_only",
+            "bar_repeat_corrupt_prob", "bar_repeat_mirror_ratio", "bar_repeat_max_bars"
+        }:
+            raise ValueError(f"Unknown training option {key}")
+    ratio = tcfg.get("max_song_weight_ratio", 3.)
+    if type(ratio) not in (float, int) or not np.isfinite(ratio) or ratio <= 0:
+        raise ValueError(f"Invalid max_song_weight_ratio {ratio!r}")
     beats_per_bar = int(gcfg.get("beats_per_bar", 4))
     a_fpb = int(fcfg.get("acoustic_frames_per_beat", gcfg.get("ticks_per_beat", 24))) * beats_per_bar
     m_fpb = int(fcfg.get("mert_frames_per_beat", 12)) * beats_per_bar
@@ -405,6 +542,12 @@ def build_whole_song_config_from_yaml(cfg: dict[str, Any]) -> WholeSongConfig:
     subbar_yaml = dict(tcfg.get("subbar_loop", {}))
     subbar_weight = float(subbar_yaml.get("weight", 0.0))
     return WholeSongConfig(
+        short_sg_weight=tcfg.get("short_sg_weight", 1.),
+        long_sg_weight=tcfg.get("long_sg_weight", 1.),
+        struct_loss_weight=tcfg.get("struct_loss_weight", 1.),
+        bar_repeat_overload_only=tcfg.get("bar_repeat_overload_only", False),
+        compute_fast_single=build_x_calibration_config_from_yaml({"train": tcfg}).fast_enabled,
+        enable_struct_tokens=mcfg.get("enable_struct_tokens", False),
         max_bars=int(wcfg.get("max_bars", 160)),
         max_dec_len=int(wcfg.get("max_dec_len", 6144)),
         full_song_prob=float(tcfg.get("full_song_prob", 0.70)),
@@ -414,7 +557,7 @@ def build_whole_song_config_from_yaml(cfg: dict[str, Any]) -> WholeSongConfig:
         crop_ctx_right_bars=int(wcfg.get("crop_ctx_right_bars", 2)),
         input_corrupt_prob=float(tcfg.get("input_corrupt_prob", 0.04)),
         bar_repeat_corrupt_prob=float(tcfg.get("bar_repeat_corrupt_prob", 0.0)),
-        bar_repeat_max_bars=int(tcfg.get("bar_repeat_max_bars", 4)),
+        bar_repeat_max_bars=tcfg.get("bar_repeat_max_bars", 4),
         bar_repeat_mirror_ratio=float(tcfg.get("bar_repeat_mirror_ratio", 0.15)),
         compute_lag1_targets=(lag1_weight > 0.0),
         lag1_lo_aud_sharp_thresh=float(lag1_yaml.get("lo_aud_sharp_thresh", 0.1875)),
@@ -468,7 +611,7 @@ def build_window_config_from_yaml(cfg: dict[str, Any]) -> WindowConfig:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Train Shirabe conditional Transformer.")
-    parser.add_argument("--config", type=Path, default=CONFIG_DIR / "Shirabe-1.yaml")
+    parser.add_argument("--config", type=Path, default=CONFIG_DIR / "Shirabe-1.1.yaml")
     parser.add_argument("--run-name", type=str, default=None)
     parser.add_argument("--epochs", type=int, default=None)
     parser.add_argument("--batch-size", type=int, default=None)
@@ -495,7 +638,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--eval-only", type=Path, default=None, help="Evaluate teacher-forcing loss on a saved checkpoint")
     parser.add_argument("--eval-split", type=str, default="val", choices=["val", "test"])
     parser.add_argument("--no-ram-cache", action="store_true", help="Disable shared RAM cache and use the disk LRU")
-    parser.add_argument("--checkpoint-min-tokens", type=int, default=None, help="Dynamic V5 decoder ckpt threshold (0=always)")
+    parser.add_argument("--checkpoint-min-tokens", type=int, default=None, help="Dynamic whole-song decoder ckpt threshold (0=always)")
     parser.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "cpu"])
     return parser.parse_args()
 
@@ -553,7 +696,11 @@ def main() -> None:
     compact_stat_arcs = bool(tcfg_yaml.get("compact_stationary_arcs", False))
 
     tokenizer = build_tokenizer_from_yaml(cfg)
-    vocab = WindowVocab(tokenizer)
+    vocab = WindowVocab(tokenizer, include_struct_tokens=mcfg_yaml.get("enable_struct_tokens", False))
+    struct_ce_weight, class_weights = struct_ce_config(tcfg_yaml)
+    if struct_ce_weight > 0 and not vocab.has_struct_tokens:
+        raise ValueError("struct_ce_weight requires STRUCT tokens")
+    struct_weights = None if class_weights is None else torch.tensor(class_weights, dtype=torch.float32, device=device)
     vocab.validate_against_vocab_json(processed_dir / "vocab.json")
     wcfg = build_window_config_from_yaml(cfg)
 
@@ -597,33 +744,41 @@ def main() -> None:
         ctx_left_bars=0 if is_whole_song_train else wcfg.ctx_left_bars,
         max_enc_len=(ws_cfg.max_bars * ws_cfg.enc_frames_per_bar) if ws_cfg is not None else wcfg.total_enc_frames,
         max_dec_len=ws_cfg.max_dec_len if ws_cfg is not None else wcfg.max_dec_len,
-        whole_song_v5=bool(mcfg_yaml.get("whole_song_v5", False)),
-        v5_enable_global_enc=bool(mcfg_yaml.get("v5_enable_global_enc", False)),
-        v5_enable_ssm_bias=bool(mcfg_yaml.get("v5_enable_ssm_bias", False)),
-        v5_enable_mirror_value=bool(mcfg_yaml.get("v5_enable_mirror_value", False)),
-        v5_rope_theta_enc=float(mcfg_yaml.get("v5_rope_theta_enc", 10000.0)),
-        v5_rope_theta_dec=float(mcfg_yaml.get("v5_rope_theta_dec", 50000.0)),
-        v5_enc_window_frames=int(mcfg_yaml.get("v5_enc_window_frames", 384)),
-        v5_global_enc_layers=int(mcfg_yaml.get("v5_global_enc_layers", 2)),
-        v5_global_max_full_bars=int(mcfg_yaml.get("v5_global_max_full_bars", 180)),
-        v5_global_window_frames=int(mcfg_yaml.get("v5_global_window_frames", 512)),
-        v5_cross_window_bars=int(mcfg_yaml.get("v5_cross_window_bars", 8)),
-        v5_mirror_bottleneck=int(mcfg_yaml.get("v5_mirror_bottleneck", 128)),
-        v5_mirror_start_layer=int(mcfg_yaml.get("v5_mirror_start_layer", 2)),
-        v5_echo_min_sim=float(mcfg_yaml.get("v5_echo_min_sim", 0.05)),
-        v5_echo_min_lag_bars=int(mcfg_yaml.get("v5_echo_min_lag_bars", 2)),
-        v5_kv_max_ctx_tokens=int(mcfg_yaml.get("v5_kv_max_ctx_tokens", 6144)),
-        v5_kv_target_keep=int(mcfg_yaml.get("v5_kv_target_keep", 4608)),
-        v5_kv_keep_recent_bars=int(mcfg_yaml.get("v5_kv_keep_recent_bars", 32)),
+        whole_song=bool(mcfg_yaml.get("whole_song", False)),
+        enable_global_enc=bool(mcfg_yaml.get("enable_global_enc", False)),
+        enable_ssm_bias=bool(mcfg_yaml.get("enable_ssm_bias", False)),
+        enable_mirror_value=bool(mcfg_yaml.get("enable_mirror_value", False)),
+        rope_theta_enc=float(mcfg_yaml.get("rope_theta_enc", 10000.0)),
+        rope_theta_dec=float(mcfg_yaml.get("rope_theta_dec", 50000.0)),
+        enc_window_frames=int(mcfg_yaml.get("enc_window_frames", 384)),
+        global_enc_layers=int(mcfg_yaml.get("global_enc_layers", 2)),
+        global_max_full_bars=int(mcfg_yaml.get("global_max_full_bars", 180)),
+        global_window_frames=int(mcfg_yaml.get("global_window_frames", 512)),
+        cross_window_bars=int(mcfg_yaml.get("cross_window_bars", 8)),
+        mirror_bottleneck=int(mcfg_yaml.get("mirror_bottleneck", 128)),
+        mirror_start_layer=int(mcfg_yaml.get("mirror_start_layer", 2)),
+        enable_struct_tokens=vocab.has_struct_tokens,
+        enable_struct_head=mcfg_yaml.get("enable_struct_head", False),
+        enable_local_echo=mcfg_yaml.get("enable_local_echo", False),
+        local_echo_lags=tuple(mcfg_yaml.get("local_echo_lags", (1, 2, 4, 8))),
+        local_echo_pos_tol=int(mcfg_yaml.get("local_echo_pos_tol", 6)),
+        echo_min_sim=float(mcfg_yaml.get("echo_min_sim", 0.05)),
+        echo_min_lag_bars=int(mcfg_yaml.get("echo_min_lag_bars", 16 if vocab.has_struct_tokens else 2)),
+        kv_max_ctx_tokens=int(mcfg_yaml.get("kv_max_ctx_tokens", 6144)),
+        kv_target_keep=int(mcfg_yaml.get("kv_target_keep", 4608)),
+        kv_keep_recent_bars=int(mcfg_yaml.get("kv_keep_recent_bars", 32)),
         **(vocab.decoder_time_config(wcfg.window_bars) if mcfg_yaml.get("decoder_time", False) else {}),
     )
 
     if mcfg.rhythm_conditioned and not (args.resume or args.init_from or args.eval_only):
-        raise ValueError("Shirabe-1 requires train.init_from, --init-from or --resume")
+        raise ValueError("V3 requires train.init_from, --init-from or --resume")
     # Eval-only mode
     if args.eval_only is not None:
-        ckpt = torch.load(args.eval_only, map_location="cpu", weights_only=True)
+        ckpt = torch.load(args.eval_only, map_location="cpu", weights_only=False)
         loaded_mcfg = ModelConfig.from_dict(ckpt["model_config"])
+        vocab = WindowVocab.for_model_config(loaded_mcfg, tokenizer)
+        if ckpt.get("vocab_tokens") != vocab.id_to_token:
+            raise ValueError("Evaluation vocabulary mismatch")
         wcfg = WindowConfig(**ckpt["window_config"])
         if wcfg.sustain_conditioned and sustain_dir is None:
             sustain_dir = processed_dir / "sustain"
@@ -823,19 +978,21 @@ def main() -> None:
                 replacement=True,
             )
             print(
-                f"[Stage 3 V5] Whole-song weighted sampler enabled: const={const_weight_rules} | "
+                f"[Stage 3] Whole-song weighted sampler enabled: const={const_weight_rules} | "
                 f"bpm={bpm_weight_rules} | complexity={complexity_weight_rules} | "
+                f"min/median/max={min(song_weights):.3f}/{np.median(song_weights):.3f}/{max(song_weights):.3f} "
+                f"hits={train_ds.sg_hits} "
                 f"mean_w={sum(song_weights)/max(1,len(song_weights)):.2f}"
             )
         n_masked_tr = sum(1 for ch in train_charts if ch.invalid_ticks)
         print(
-            f"[Stage 3 V5] Loaded whole-song charts in {time.perf_counter() - t_load0:.2f}s | "
+            f"[Stage 3] Loaded whole-song charts in {time.perf_counter() - t_load0:.2f}s | "
             f"train={len(train_charts)} charts ({n_masked_tr} w/ invalid_ticks preserved) | "
             f"val={len(val_charts)} charts | max_bars={ws_cfg.max_bars}, max_dec_len={ws_cfg.max_dec_len}, "
             f"full_prob={ws_cfg.full_song_prob:.2f}, crop={ws_cfg.crop_min_bars}-{ws_cfg.crop_max_bars}b, "
             f"ctx=({ws_cfg.crop_ctx_left_bars},{ws_cfg.crop_ctx_right_bars})b, chunk_bars={chunk_bars}, "
             f"p3_pred={pred_sustain_dir} (prob={ws_cfg.p3_ctx_pred_prob:.2f}), "
-            f"echo_min_sim={mcfg.v5_echo_min_sim:.2f}, echo_min_lag={mcfg.v5_echo_min_lag_bars}, bar_rep_p={ws_cfg.bar_repeat_corrupt_prob:.2f}, "
+            f"echo_min_sim={mcfg.echo_min_sim:.2f}, echo_min_lag={mcfg.echo_min_lag_bars}, bar_rep_p={ws_cfg.bar_repeat_corrupt_prob:.2f}, "
             f"in_corrupt={ws_cfg.input_corrupt_prob:.2f}"
         )
     else:
@@ -938,7 +1095,7 @@ def main() -> None:
     n_params = model.num_parameters()
     print(
         f"[Stage 3] Model parameters: {n_params:,} ({n_params / 1e6:.2f}M) | vocab={vocab.vocab_size} | "
-        f"v5={mcfg.whole_song_v5} ckpt={use_grad_ckpt} (min_tok={ckpt_min_tokens}, enc_ckpt={model.enc_gradient_checkpointing}) "
+        f"whole_song={mcfg.whole_song} ckpt={use_grad_ckpt} (min_tok={ckpt_min_tokens}, enc_ckpt={model.enc_gradient_checkpointing}) "
         f"ram_cache={use_ram_cache} val_bs={val_batch_size}"
     )
 
@@ -949,15 +1106,7 @@ def main() -> None:
     grad_clip = float(tcfg_yaml.get("grad_clip", 1.0))
     label_smoothing = float(tcfg_yaml.get("label_smoothing", 0.05))
     if mcfg.rhythm_conditioned:
-        x_cal_cfg = XCalibrationConfig(
-            smooth_eps=float(tcfg_yaml.get("arctap_x_smooth_eps", 0.0)),
-            smooth_sigma=float(tcfg_yaml.get("arctap_x_smooth_sigma", 1.0)),
-            dist_weight=float(tcfg_yaml.get("arctap_x_dist_weight", 0.0)),
-            dist_min_count=int(tcfg_yaml.get("arctap_x_dist_min_count", 4)),
-            center_repeat_weight=float(tcfg_yaml.get("arctap_center_repeat_weight", 0.0)),
-            center_exit_weight=float(tcfg_yaml.get("arctap_center_exit_weight", 1.0)),
-            three_point_excess_weight=float(tcfg_yaml.get("arctap_3pt_excess_weight", 0.0)),
-        )
+        x_cal_cfg = build_x_calibration_config_from_yaml({"train": tcfg_yaml})
         x_tables = build_x_calibration_tables(vocab, x_cal_cfg, device)
     if mcfg.sustain_conditioned:
         ac_yaml = dict(tcfg_yaml.get("arc_calibration", {}))
@@ -1012,23 +1161,27 @@ def main() -> None:
     lag01_cap = float(tcfg_yaml.get("lag01_cap", 0.30))
 
     sustain_head_lr_scale = float(tcfg_yaml.get("sustain_head_lr_scale", 10.0))
-    v5_new_lr_scale = float(tcfg_yaml.get("v5_new_lr_scale", 5.0))
-    v5_gate_lr_scale = float(tcfg_yaml.get("v5_gate_lr_scale", 100.0))
+    new_lr_scale = float(tcfg_yaml.get("new_lr_scale", 5.0))
+    gate_lr_scale = float(tcfg_yaml.get("gate_lr_scale", 100.0))
+    local_gate_lr_scale = tcfg_yaml.get("local_gate_lr_scale", None)
+    if local_gate_lr_scale is not None:
+        local_gate_lr_scale = float(local_gate_lr_scale)
     save_epochs = {int(e) for e in tcfg_yaml.get("save_epochs", ())}
     optimizer = build_optimizer(
         model,
         lr=base_lr,
         weight_decay=weight_decay,
         sustain_head_lr_scale=sustain_head_lr_scale,
-        v5_new_lr_scale=v5_new_lr_scale,
-        v5_gate_lr_scale=v5_gate_lr_scale,
+        new_lr_scale=new_lr_scale,
+        gate_lr_scale=gate_lr_scale,
+        local_gate_lr_scale=local_gate_lr_scale,
     )
-    if mcfg.whole_song_v5:
+    if mcfg.whole_song:
         grp_summary = [
             f"scale={pg['lr_scale']:g}(lr={pg['lr']:.2e},wd={pg['weight_decay']:g},n={sum(p.numel() for p in pg['params']):,})"
             for pg in optimizer.param_groups
         ]
-        print(f"[Stage 3 V5] Optimizer groups: {' | '.join(grp_summary)}")
+        print(f"[Stage 3] Optimizer groups: {' | '.join(grp_summary)}")
 
     steps_per_epoch_batches = (
         min(len(train_loader), args.max_steps_per_epoch)
@@ -1049,7 +1202,7 @@ def main() -> None:
 
     init_notes = {}
     if args.resume is not None:
-        ckpt = torch.load(args.resume, map_location="cpu", weights_only=True)
+        ckpt = torch.load(args.resume, map_location="cpu", weights_only=False)
         if mcfg.rhythm_conditioned and (ckpt["vocab_tokens"] != vocab.id_to_token
                                         or ModelConfig.from_dict(ckpt["model_config"]) != mcfg
                                         or WindowConfig(**ckpt["window_config"]) != wcfg):
@@ -1069,11 +1222,13 @@ def main() -> None:
             f"(best_val_loss={best_val_loss:.4f} @ ep {best_epoch}, no_improve={epochs_without_improve})"
         )
     elif args.init_from is not None:
-        ckpt = torch.load(args.init_from, map_location="cpu", weights_only=True)
-        if "vocab_tokens" in ckpt and ckpt["vocab_tokens"] != vocab.id_to_token:
+        ckpt = torch.load(args.init_from, map_location="cpu", weights_only=False)
+        if not vocab.has_struct_tokens and "vocab_tokens" in ckpt and ckpt["vocab_tokens"] != vocab.id_to_token:
             raise ValueError(f"Warm-start vocabulary mismatch in {args.init_from}")
-        if mcfg.whole_song_v5:
-            init_notes = model.load_v4_into_v5(ckpt, vocab.id_to_token)
+        if vocab.has_struct_tokens:
+            init_notes = model.load_v1_into_v1_1(ckpt, vocab.id_to_token)
+        elif mcfg.whole_song:
+            init_notes = model.load_pretrained_into_whole_song(ckpt, vocab.id_to_token)
         elif mcfg.sustain_conditioned:
             src_mcfg = ModelConfig.from_dict(ckpt["model_config"])
             if src_mcfg.sustain_conditioned:
@@ -1113,6 +1268,7 @@ def main() -> None:
         lag1_hilo_sum = 0.0
         lag1_nc_sum = 0.0
         lag1_count_sum = 0.0
+        conditional_sums = {}
         subbar_loop_sum = 0.0
         subbar_tap_sum = 0.0
         subbar_arc_sum = 0.0
@@ -1121,6 +1277,7 @@ def main() -> None:
         arc_y_dist_sum = 0.0
         arc_01_y_sum = 0.0
         role_loss_sum = 0.0
+        struct_ce_sum = 0.0
         role_correct_sum = 0.0
         role_count_sum = 0.0
         mode_counts = torch.zeros(3, dtype=torch.long)
@@ -1147,7 +1304,7 @@ def main() -> None:
             mert = batch["mert"].to(device, non_blocking=True)
             meta = batch["meta"].to(device, non_blocking=True)
             if use_gpu_aug:
-                acoustic, mert = apply_v5_gpu_audio_augment_(acoustic, mert, meta, aug_cfg)
+                acoustic, mert = apply_gpu_audio_augment_(acoustic, mert, meta, aug_cfg)
             else:
                 if acoustic.dtype != torch.float32:
                     acoustic = acoustic.float()
@@ -1226,6 +1383,8 @@ def main() -> None:
                         other_onset_mask=batch["other_onset_mask"].to(device, non_blocking=True),
                         tok_bar=tok_bar,
                         chunk_bars=chunk_bars,
+                        arctap_fast_single_mask=(batch["arctap_fast_single_mask"].to(device)
+                                                 if x_cal_cfg.fast_enabled else None),
                         lag1_cfg=lag1_cal_cfg if lag1_tables is not None else None,
                         lag1_tables=lag1_tables,
                         lag1_targets=lag1_targets,
@@ -1233,7 +1392,7 @@ def main() -> None:
                         subbar_tables=subbar_tables,
                         subbar_targets=subbar_targets,
                     )
-                    if lag01_l2_weight > 0.0 and mcfg.whole_song_v5:
+                    if lag01_l2_weight > 0.0 and mcfg.whole_song:
                         lag_terms = [
                             F.relu(dl.lag_bias_emb.weight[:2].float() - lag01_cap).square().mean()
                             for dl in model.dec_layers
@@ -1242,6 +1401,10 @@ def main() -> None:
                         if lag_terms:
                             loss = loss + lag01_l2_weight * (sum(lag_terms) / len(lag_terms))
                     x_dist_sum += aux["arctap_x_dist_loss"].detach()
+                    if x_cal_cfg.fast_enabled or x_cal_cfg.floor_y_excess_weight:
+                        for k, v in aux.items():
+                            if k.startswith(("arctap_fast_single_", "arctap_floor_y_")):
+                                conditional_sums[k] = conditional_sums.get(k, 0.) + v.detach()
                     x_3pt_sum += aux["arctap_3pt_excess_loss"].detach()
                     x_count += aux["arctap_x_count"]
                     center_rep_sum += aux["center_repeat_loss"].detach()
@@ -1284,6 +1447,10 @@ def main() -> None:
                             ignore_index=IGNORE_INDEX, label_smoothing=label_smoothing,
                         )
 
+            if struct_ce_weight > 0:
+                struct_ce = struct_ce_loss(logits, labels, struct_weights)
+                loss = loss + struct_ce_weight * struct_ce
+                struct_ce_sum += struct_ce.detach()
             n_valid_t = (labels != IGNORE_INDEX).sum()
             train_loss_sum_t += loss.detach().double() * n_valid_t.double()
             train_tok_count_t += n_valid_t
@@ -1325,7 +1492,10 @@ def main() -> None:
         train_loss_sum = float(train_loss_sum_t.item())
         train_sec = time.perf_counter() - ep_t0
         train_loss = train_loss_sum / max(1, train_tok_count)
-        tf_metrics = evaluate_teacher_forcing(model, val_loader, vocab, device, amp_dtype)
+        tf_metrics = evaluate_teacher_forcing(
+            model, val_loader, vocab, device, amp_dtype,
+            (x_cal_cfg, x_tables, chunk_bars) if is_whole_song_train and
+            (x_cal_cfg.fast_enabled or x_cal_cfg.floor_y_excess_weight) else None)
         ep_sec = time.perf_counter() - ep_t0
 
         is_best = tf_metrics["val_loss"] < best_val_loss
@@ -1357,6 +1527,8 @@ def main() -> None:
             "epochs_without_improve": epochs_without_improve,
         }
 
+        if struct_ce_weight > 0:
+            record["struct_ce_loss"] = float(struct_ce_sum) / steps_per_epoch_batches
         if mcfg.rhythm_conditioned:
             record["arctap_x_dist_loss"] = float(x_dist_sum) / steps_per_epoch_batches
             record["arctap_x_count"] = int(x_count)
@@ -1367,6 +1539,10 @@ def main() -> None:
         if mcfg.sustain_conditioned:
             record["arc_x_dist_loss"] = float(arc_x_dist_sum) / steps_per_epoch_batches
             record["arc_y_dist_loss"] = float(arc_y_dist_sum) / steps_per_epoch_batches
+            if conditional_sums:
+                metrics = _conditional_summary(conditional_sums, steps_per_epoch_batches)
+                record.update(metrics)
+                print("Conditional ArcTap train", metrics, "val", {k: tf_metrics["val_"+k] for k in metrics})
             record["arctap_3pt_excess_loss"] = float(x_3pt_sum) / steps_per_epoch_batches
             record["arc_3pt_x_excess_loss"] = float(arc_3pt_x_sum) / steps_per_epoch_batches
             record["arc_01_y_excess_loss"] = float(arc_01_y_sum) / steps_per_epoch_batches
@@ -1386,8 +1562,8 @@ def main() -> None:
             record["role_acc"] = (
                 float(role_correct_sum) / float(role_count_sum) if float(role_count_sum) > 0 else None
             )
-        if mcfg.whole_song_v5:
-            record["v5_gate_stats"] = _collect_v5_gate_stats(model)
+        if mcfg.whole_song:
+            record["gate_stats"] = _collect_gate_stats(model)
 
         will_early_stop = early_stop_patience > 0 and epochs_without_improve >= early_stop_patience
 
@@ -1425,6 +1601,15 @@ def main() -> None:
             f"(pos={tf_metrics['val_acc_pos']*100:.1f}%, note={tf_metrics['val_acc_note']*100:.1f}%, "
             f"coord={tf_metrics['val_acc_coord']*100:.1f}%)"
         )
+        if vocab.has_struct_tokens:
+            if struct_ce_weight > 0:
+                msg += f" | struct_ce_loss={record['struct_ce_loss']:.4f}"
+            counts = [tf_metrics["val_struct_pred_" + name.removeprefix("STRUCT_").lower()] for name in STRUCT_TOKENS]
+            msg += (
+                f" | STRUCT acc={tf_metrics['val_acc_struct']:.1%} macro={tf_metrics['val_struct_macro_recall']:.1%}"
+                f" far={tf_metrics['val_struct_far_recall']:.1%} loc={tf_metrics['val_struct_loc_recall']:.1%}"
+                f" pred[NEW,L1,L2,L4,L8,FAR,VAR]={counts}"
+            )
         if mcfg.rhythm_conditioned:
             msg += f" | arctap_x_dist_loss={record['arctap_x_dist_loss']:.5f}"
         if mcfg.sustain_conditioned:
@@ -1450,9 +1635,9 @@ def main() -> None:
                 )
                 + f" | role_acc={r_str}"
             )
-        if mcfg.whole_song_v5 and record.get("v5_gate_stats"):
-            gs = record["v5_gate_stats"]
-            msg += " | v5_gates(" + ",".join(f"{k}={v:.3f}" for k, v in gs.items()) + ")"
+        if mcfg.whole_song and record.get("gate_stats"):
+            gs = record["gate_stats"]
+            msg += " | gates(" + ",".join(f"{k}={v:.3f}" for k, v in gs.items()) + ")"
         if is_best:
             msg += " *BEST*"
         print(msg, flush=True)

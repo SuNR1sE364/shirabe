@@ -4,7 +4,7 @@
 
 **Shirabe** is a whole-song neural chart generation model and toolchain, generating playable `.aff` charts directly from an audio file and a target Chart Constant.
 
-The first public release, **Shirabe-1**, uses a three-stage pipeline (**Rhythm-V3** onset selection → whole-song sustain planning → whole-song placement & constrained decoding) that balances rhythm alignment, cross-section musical structure, and two-hand physical playability across the entire track.
+The latest public release, **Shirabe-1.1** (backward-compatible with **Shirabe-1** weights), uses a three-stage pipeline (**Rhythm-V3** onset selection with 96-tick grid fusion → whole-song sustain planning → whole-song placement & constrained decoding) that balances rhythm alignment, explicit bar-level structure & dual-channel echo callbacks, and two-hand physical playability across the entire track.
 
 ## Key Features
 
@@ -36,19 +36,19 @@ python -m pip install .
 
 ## Model Weights
 
-Model weights are hosted on Hugging Face: [SuNR1sE364/Shirabe-1](https://huggingface.co/SuNR1sE364/Shirabe-1) (see the model card for detailed architecture documentation; future releases will also be listed in the [Shirabe Collection](https://huggingface.co/collections/SuNR1sE364/shirabe-6b349f1340873a463ec14446)). Download the checkpoints directly with the Hugging Face CLI, or place them manually under `checkpoints/Shirabe-1/`:
+Model weights are hosted on Hugging Face (see the [Shirabe Collection](https://huggingface.co/collections/SuNR1sE364/shirabe-6b349f1340873a463ec14446) and previous release [SuNR1sE364/Shirabe-1](https://huggingface.co/SuNR1sE364/Shirabe-1)). Download `SuNR1sE364/Shirabe-1.1` directly with the Hugging Face CLI, or place the files manually under `checkpoints/Shirabe-1.1/`:
 
 ```bash
-hf download SuNR1sE364/Shirabe-1 rhythm.pt planner.pt placement.pt --local-dir checkpoints/Shirabe-1
+hf download SuNR1sE364/Shirabe-1.1 rhythm.pt planner.pt placement.pt --local-dir checkpoints/Shirabe-1.1
 ```
 
 (Custom paths can also be passed via CLI flags.)
 
 | File | Role | Default Path |
 | --- | --- | --- |
-| `rhythm.pt` | Stage 1: **Rhythm-V3** onset selection weights | `checkpoints/Shirabe-1/rhythm.pt` |
-| `planner.pt` | Stage 2: Whole-song sustain (Arc / Hold) planner | `checkpoints/Shirabe-1/planner.pt` |
-| `placement.pt` | Stage 3: Whole-song placement model | `checkpoints/Shirabe-1/placement.pt` |
+| `rhythm.pt` | Stage 1: **Rhythm-V3** onset selection weights | `checkpoints/Shirabe-1.1/rhythm.pt` |
+| `planner.pt` | Stage 2: Whole-song sustain (Arc / Hold) planner | `checkpoints/Shirabe-1.1/planner.pt` |
+| `placement.pt` | Stage 3: Whole-song placement model | `checkpoints/Shirabe-1.1/placement.pt` |
 
 All checkpoints use PyTorch dictionary format and are loaded with `weights_only=True`.
 
@@ -125,11 +125,12 @@ shirabe-generate input.wav -c 11.2 --allow-multifinger -o outputs/byd_demo
 | `--placement-seed` | Independent seed for placement decoding | Same as `--seed` |
 | `--sustain-plan` | Load an existing `sustain_plan.json` | None |
 | `--rhythm-density` | Onset density scaling factor | `1.0` |
+| `--fuse-onsets` / `--no-fuse-onsets` | Fuse high-similarity bars on the 96-tick grid | On (auto-off with `--sustain-plan`) |
 | `--allow-multifinger` | Allow up to 4 simultaneous hands | Off (2-hand strict) |
 | `--clip-start-sec` / `--clip-bars` | Clip start time (sec) and length (bars) | Full song |
 | `--cache-dense-features` | Save/load dense audio feature cache (`.npz`) | None |
 | `--device` / `--precision` | Inference device & precision (`bf16` / `fp16` / `fp32`) | `auto` / `bf16` |
-| `--checkpoint` / `--planner-checkpoint` / `--rhythm-checkpoint` | Custom checkpoint paths for each stage | `checkpoints/Shirabe-1/*.pt` |
+| `--checkpoint` / `--planner-checkpoint` / `--rhythm-checkpoint` | Custom checkpoint paths for each stage | `checkpoints/Shirabe-1.1/*.pt` |
 
 Run `shirabe-generate --help` for the full list of options.
 
@@ -157,7 +158,7 @@ This repository also provides generic data-preparation and training CLI entry po
   - `shirabe-cache-plans`: Cache predicted sustain plans
   - `shirabe-train`: Train the whole-song placement model
 
-Model architecture configs are located at [src/shirabe/configs/Shirabe-1.yaml](src/shirabe/configs/Shirabe-1.yaml) and [src/shirabe/configs/Shirabe-1-planner.yaml](src/shirabe/configs/Shirabe-1-planner.yaml). Copy them and pass `--config` along with CLI options to customize training.
+Model architecture configs are located at [src/shirabe/configs/Shirabe-1.1.yaml](src/shirabe/configs/Shirabe-1.1.yaml) and [src/shirabe/configs/Shirabe-1.1-planner.yaml](src/shirabe/configs/Shirabe-1.1-planner.yaml) (with `Shirabe-1.yaml` and `Shirabe-1-planner.yaml` retained for backward compatibility). Copy them and pass `--config` along with CLI options to customize training.
 
 ## Acknowledgements, Tests & License
 

@@ -1,4 +1,4 @@
-"""Charter V3/V4/V5 conditioning. All time indices are local, zero-based and input-side causal."""
+"""Charter Shirabe conditioning. All time indices are local, zero-based and input-side causal."""
 from dataclasses import dataclass
 import math
 
@@ -36,7 +36,7 @@ class PlanBatch:
     s_max_src: Tensor | None = None           # (B, B_bars, B_bars) float32 max(S1_src, S_p4_src)
 
     @classmethod
-    def from_views(cls, views, close_flags, device, sustain_plans=None, **v5_extras):
+    def from_views(cls, views, close_flags, device, sustain_plans=None, **ws_extras):
         features = [v.features(close) for v, close in zip(views, close_flags, strict=True)]
         core_keys = (
             "rhythm_plan",
@@ -52,7 +52,7 @@ class PlanBatch:
         }
         if sustain_plans is not None:
             batch["sustain_plan"] = torch.stack([torch.as_tensor(sp, dtype=torch.float32) for sp in sustain_plans])
-        for k, v in v5_extras.items():
+        for k, v in ws_extras.items():
             if v is not None:
                 batch[k] = v if isinstance(v, Tensor) else torch.as_tensor(v)
         return cls.from_batch(batch, device)
@@ -107,6 +107,8 @@ class EncoderContext:
     s_max_src: Tensor | None = None
     ablate_ssm: str = "none"
     disable_mirror_value: bool = False
+    disable_local_echo: bool = False
+    struct_bar_feats: Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -184,17 +186,17 @@ def _gather(features, index):
 class RhythmConditioning(nn.Module):
     def __init__(self, cfg):
         super().__init__()
-        vocab = WindowVocab()
+        vocab = WindowVocab.for_model_config(cfg)
         if cfg.vocab_size != vocab.vocab_size or cfg.time_bars:
             raise ValueError("V3 requires WindowVocab and replaces the R4-A time module")
         self.left = cfg.ctx_left_bars * 96
         self.sustain_conditioned = bool(getattr(cfg, "sustain_conditioned", False))
-        self.whole_song_v5 = bool(getattr(cfg, "whole_song_v5", False))
+        self.whole_song = bool(getattr(cfg, "whole_song", False))
         d = cfg.d_model
         self.hard_proj = _zero_linear(16, d)
         self.soft_proj = _zero_linear(32, d, frozen=not cfg.enable_soft_hints)
         self.mem_proj = nn.Linear(d, d)
-        if self.whole_song_v5:
+        if self.whole_song:
             # Remove fixed 20-bar hard limit; use zero-init phrase bar (mod 16) + song progress
             self.bar_emb = None
             self.phrase_bar_emb = nn.Embedding(16, d)
@@ -618,7 +620,7 @@ class RhythmConditioning(nn.Module):
         raw_tick = left_ticks + bars * 96 + positions.clamp_min(0)
         tick = raw_tick.clamp(0, n - 1)
         # BAR is valid even when the first playable audio sample falls later in the bar.
-        if self.whole_song_v5:
+        if self.whole_song:
             valid = target & (bars >= 0) & (stop == 0)
         else:
             assert self.bar_emb is not None
@@ -659,7 +661,7 @@ class RhythmConditioning(nn.Module):
             r.committed_new_onsets, r.active_sustain,
             plan.must_close_before_eos[:, None].expand_as(r.pos),
         ), -1)
-        if self.whole_song_v5:
+        if self.whole_song:
             assert self.phrase_bar_emb is not None and self.song_progress_proj is not None
             b_sz = ids.size(0)
             bar_off = (

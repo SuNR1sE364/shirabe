@@ -181,7 +181,7 @@ def _toks(vocab, names: list[str]) -> list[int]:
     return [vocab.token_to_id[name] for name in names]
 
 
-def _make_tiny_v5_inputs(
+def _make_tiny_ws_inputs(
     num_bars: int = 8,
     batch_size: int = 1,
     seed: int = 123,
@@ -332,10 +332,10 @@ def _make_tiny_v5_inputs(
 
 def _tiny_model_cfg(
     *,
-    whole_song_v5: bool = True,
-    v5_enable_global_enc: bool = True,
-    v5_enable_ssm_bias: bool = True,
-    v5_enable_mirror_value: bool = True,
+    whole_song: bool = True,
+    enable_global_enc: bool = True,
+    enable_ssm_bias: bool = True,
+    enable_mirror_value: bool = True,
     ctx_left_bars: int = 0,
     max_enc_len: int = 480,
     max_dec_len: int = 1024,
@@ -357,21 +357,21 @@ def _tiny_model_cfg(
         sustain_conditioned=True,
         melody_96_dim=32,
         ctx_left_bars=ctx_left_bars,
-        whole_song_v5=whole_song_v5,
-        v5_enable_global_enc=v5_enable_global_enc,
-        v5_enable_ssm_bias=v5_enable_ssm_bias,
-        v5_enable_mirror_value=v5_enable_mirror_value,
-        v5_enc_window_frames=192,
-        v5_global_enc_layers=2,
-        v5_global_max_full_bars=180,
-        v5_global_window_frames=128,
-        v5_cross_window_bars=8,
-        v5_mirror_bottleneck=32,
-        v5_mirror_start_layer=2,
+        whole_song=whole_song,
+        enable_global_enc=enable_global_enc,
+        enable_ssm_bias=enable_ssm_bias,
+        enable_mirror_value=enable_mirror_value,
+        enc_window_frames=192,
+        global_enc_layers=2,
+        global_max_full_bars=180,
+        global_window_frames=128,
+        cross_window_bars=8,
+        mirror_bottleneck=32,
+        mirror_start_layer=2,
     )
 
 
-def test_v5_load_v4_into_v5_whitelist_step0_parity_and_nonzero_mirror_grads():
+def test_ws_load_pretrained_into_whole_song_whitelist_step0_parity_and_nonzero_mirror_grads():
     import torch
     from shirabe.dataset import WindowVocab
     from shirabe.model import ShirabeModel
@@ -381,10 +381,10 @@ def test_v5_load_v4_into_v5_whitelist_step0_parity_and_nonzero_mirror_grads():
 
     # 1. V4 -> V5 (rope_align) -> V5 (full) whitelist validation
     v4_cfg = _tiny_model_cfg(
-        whole_song_v5=False,
-        v5_enable_global_enc=False,
-        v5_enable_ssm_bias=False,
-        v5_enable_mirror_value=False,
+        whole_song=False,
+        enable_global_enc=False,
+        enable_ssm_bias=False,
+        enable_mirror_value=False,
         ctx_left_bars=2,
     )
     v4_model = ShirabeModel(v4_cfg).eval()
@@ -395,14 +395,14 @@ def test_v5_load_v4_into_v5_whitelist_step0_parity_and_nonzero_mirror_grads():
     }
 
     s1a_cfg = _tiny_model_cfg(
-        whole_song_v5=True,
-        v5_enable_global_enc=False,
-        v5_enable_ssm_bias=False,
-        v5_enable_mirror_value=False,
+        whole_song=True,
+        enable_global_enc=False,
+        enable_ssm_bias=False,
+        enable_mirror_value=False,
         ctx_left_bars=2,
     )
     s1a_model = ShirabeModel(s1a_cfg).eval()
-    notes_1a = s1a_model.load_v4_into_v5(v4_ckpt, vocab.id_to_token)
+    notes_1a = s1a_model.load_pretrained_into_whole_song(v4_ckpt, vocab.id_to_token)
     assert notes_1a["source_kind"] == "v4"
     assert set(notes_1a["dropped_keys"]) == {"dec_pos_emb.weight", "rhythm.bar_emb.weight"}
     assert "rhythm.phrase_bar_emb.weight" in notes_1a["new_keys"]
@@ -415,7 +415,7 @@ def test_v5_load_v4_into_v5_whitelist_step0_parity_and_nonzero_mirror_grads():
         "vocab_tokens": vocab.id_to_token,
     }
     with pytest.raises(ValueError, match="Unexpected dropped source keys"):
-        ShirabeModel(s1a_cfg).load_v4_into_v5(bad_ckpt, vocab.id_to_token)
+        ShirabeModel(s1a_cfg).load_pretrained_into_whole_song(bad_ckpt, vocab.id_to_token)
 
     # 2. rope_align -> full V5: Step-0 outputs must match bit-for-bit (zero-init invariance)
     s1a_ckpt = {
@@ -424,18 +424,18 @@ def test_v5_load_v4_into_v5_whitelist_step0_parity_and_nonzero_mirror_grads():
         "vocab_tokens": vocab.id_to_token,
     }
     full_cfg = _tiny_model_cfg(
-        whole_song_v5=True,
-        v5_enable_global_enc=True,
-        v5_enable_ssm_bias=True,
-        v5_enable_mirror_value=True,
+        whole_song=True,
+        enable_global_enc=True,
+        enable_ssm_bias=True,
+        enable_mirror_value=True,
         ctx_left_bars=2,
     )
     full_model = ShirabeModel(full_cfg).eval()
-    notes_1b = full_model.load_v4_into_v5(s1a_ckpt, vocab.id_to_token)
+    notes_1b = full_model.load_pretrained_into_whole_song(s1a_ckpt, vocab.id_to_token)
     assert notes_1b["source_kind"] == "v5"
     assert notes_1b["dropped_keys"] == []
 
-    inp = _make_tiny_v5_inputs(num_bars=10, batch_size=1, seed=55, ctx_left=2, with_ssm=True)
+    inp = _make_tiny_ws_inputs(num_bars=10, batch_size=1, seed=55, ctx_left=2, with_ssm=True)
     with torch.no_grad():
         logits_1a = s1a_model(
             inp["acoustic"], inp["mert"], inp["meta"], inp["enc_region_ids"], inp["enc_padding_mask"],
@@ -459,7 +459,7 @@ def test_v5_load_v4_into_v5_whitelist_step0_parity_and_nonzero_mirror_grads():
     )
     loss0 = out0.pow(2).mean()
     loss0.backward()
-    for i in range(full_cfg.v5_mirror_start_layer, full_cfg.dec_layers):
+    for i in range(full_cfg.mirror_start_layer, full_cfg.dec_layers):
         layer = full_model.dec_layers[i]
         assert layer.alpha_mir is not None and layer.alpha_mir.grad is not None
         assert float(layer.alpha_mir.grad.abs().sum().item()) > 0.0
@@ -476,13 +476,13 @@ def test_v5_load_v4_into_v5_whitelist_step0_parity_and_nonzero_mirror_grads():
         inp["dec_in"], inp["dec_seg"], inp["const_ids"], plan=inp["plan"],
     )
     out1.pow(2).mean().backward()
-    for i in range(full_cfg.v5_mirror_start_layer, full_cfg.dec_layers):
+    for i in range(full_cfg.mirror_start_layer, full_cfg.dec_layers):
         layer = full_model.dec_layers[i]
         assert float(layer.mir_down.weight.grad.abs().sum().item()) > 0.0
         assert float(layer.mir_up.weight.grad.abs().sum().item()) > 0.0
 
 
-def test_v5_mirror_view_value_involution_equivariance_and_ablation():
+def test_ws_mirror_view_value_involution_equivariance_and_ablation():
     import torch
     from shirabe.dataset import WindowVocab
     from shirabe.model import ShirabeModel, build_mirror_tok_lut
@@ -502,9 +502,9 @@ def test_v5_mirror_view_value_involution_equivariance_and_ablation():
 
     # Mirror equivariance on token sequence
     torch.manual_seed(29)
-    cfg = _tiny_model_cfg(whole_song_v5=True, v5_enable_global_enc=True, v5_enable_ssm_bias=True, v5_enable_mirror_value=True)
+    cfg = _tiny_model_cfg(whole_song=True, enable_global_enc=True, enable_ssm_bias=True, enable_mirror_value=True)
     model = ShirabeModel(cfg).eval()
-    inp = _make_tiny_v5_inputs(num_bars=10, batch_size=1, seed=91)
+    inp = _make_tiny_ws_inputs(num_bars=10, batch_size=1, seed=91)
     dec_in = inp["dec_in"]
     mir_dec_in = lut[dec_in]
     # Under mirror augmentation, e_mir(mir_dec_in) == tok_emb(dec_in) * sqrt(d)
@@ -512,7 +512,7 @@ def test_v5_mirror_view_value_involution_equivariance_and_ablation():
 
     # Activate non-zero alpha_mir on Layers 2-3
     with torch.no_grad():
-        for i in range(cfg.v5_mirror_start_layer, cfg.dec_layers):
+        for i in range(cfg.mirror_start_layer, cfg.dec_layers):
             model.dec_layers[i].alpha_mir.fill_(0.6)
 
         logits_full = model(
@@ -526,7 +526,7 @@ def test_v5_mirror_view_value_involution_equivariance_and_ablation():
         assert float((logits_full - logits_ablate).abs().max().item()) > 1e-4
 
         # Disabling mirror_value must equal zeroing alpha_mir bit-for-bit, with identical KV cache shape
-        for i in range(cfg.v5_mirror_start_layer, cfg.dec_layers):
+        for i in range(cfg.mirror_start_layer, cfg.dec_layers):
             model.dec_layers[i].alpha_mir.zero_()
         logits_zero_alpha = model(
             inp["acoustic"], inp["mert"], inp["meta"], inp["enc_region_ids"], inp["enc_padding_mask"],
@@ -548,13 +548,13 @@ def test_v5_mirror_view_value_involution_equivariance_and_ablation():
 
 
 @pytest.mark.parametrize("num_bars", [12, 36])
-def test_v5_causality_and_full_vs_chunk_vs_static_kv_cache_parity(num_bars: int):
+def test_ws_causality_and_full_vs_chunk_vs_static_kv_cache_parity(num_bars: int):
     """Covers both short-window (<=32b) and long-song (>32b block-sparse) cross-attention paths."""
     import torch
     from shirabe.model import ShirabeModel
 
     torch.manual_seed(42 + num_bars)
-    cfg = _tiny_model_cfg(whole_song_v5=True, v5_enable_global_enc=True, v5_enable_ssm_bias=True, v5_enable_mirror_value=True)
+    cfg = _tiny_model_cfg(whole_song=True, enable_global_enc=True, enable_ssm_bias=True, enable_mirror_value=True)
     model = ShirabeModel(cfg).eval()
     model.set_reference_fp32(True)
 
@@ -580,7 +580,7 @@ def test_v5_causality_and_full_vs_chunk_vs_static_kv_cache_parity(num_bars: int)
                 torch.nn.init.normal_(dl.echo_gate_proj.weight, std=0.1)
                 torch.nn.init.normal_(dl.echo_gate_proj.bias, std=0.1)
 
-    inp = _make_tiny_v5_inputs(num_bars=num_bars, batch_size=1, seed=77 + num_bars)
+    inp = _make_tiny_ws_inputs(num_bars=num_bars, batch_size=1, seed=77 + num_bars)
     dec_in = inp["dec_in"][:, :96]  # multi-bar prefix + target slice
     dec_seg = inp["dec_seg"][:, :96]
     L = dec_in.size(1)
@@ -637,22 +637,22 @@ def test_v5_causality_and_full_vs_chunk_vs_static_kv_cache_parity(num_bars: int)
         assert chunk_diff < 1e-4, f"Full vs chunked KV-Cache mismatch ({num_bars}b): max_diff={chunk_diff}"
 
 
-def test_v5_pre_rope_similarity_kv_eviction_and_ultralong_global_window():
+def test_ws_pre_rope_similarity_kv_eviction_and_ultralong_global_window():
     import torch
     from shirabe.model import ShirabeModel
 
     torch.manual_seed(101)
-    cfg = _tiny_model_cfg(whole_song_v5=True, v5_enable_global_enc=True, v5_enable_ssm_bias=True, v5_enable_mirror_value=True)
+    cfg = _tiny_model_cfg(whole_song=True, enable_global_enc=True, enable_ssm_bias=True, enable_mirror_value=True)
     # Trigger ultra-long 4fpb W_4 windowing (> max_full_bars) and tight KV eviction cap
-    cfg.v5_global_max_full_bars = 12
-    cfg.v5_global_window_frames = 32  # 8 bars * 4 fpb
-    cfg.v5_kv_max_ctx_tokens = 96
-    cfg.v5_kv_target_keep = 70
-    cfg.v5_kv_keep_recent_bars = 2
+    cfg.global_max_full_bars = 12
+    cfg.global_window_frames = 32  # 8 bars * 4 fpb
+    cfg.kv_max_ctx_tokens = 96
+    cfg.kv_target_keep = 70
+    cfg.kv_keep_recent_bars = 2
 
     model = ShirabeModel(cfg).eval()
-    # 16 bars > v5_global_max_full_bars (12) exercises Global4fpbRoPEEncoderLayer W_4 window path
-    inp = _make_tiny_v5_inputs(num_bars=16, batch_size=1, seed=202)
+    # 16 bars > global_max_full_bars (12) exercises Global4fpbRoPEEncoderLayer W_4 window path
+    inp = _make_tiny_ws_inputs(num_bars=16, batch_size=1, seed=202)
     dec_in = inp["dec_in"]
     dec_seg = inp["dec_seg"]
     # Make bar 2 strongly similar to remaining future bars [8..16), bar 0 & 1 unrelated
@@ -668,8 +668,8 @@ def test_v5_pre_rope_similarity_kv_eviction_and_ultralong_global_window():
         assert torch.isfinite(ctx.memory).all()
         assert ctx.enc_1 is not None and torch.isfinite(ctx.enc_1).all()
 
-        kv = model.allocate_static_kv_cache(1, cfg.v5_kv_max_ctx_tokens, ctx, dtype=torch.float32)
-        key_valid = torch.zeros((1, cfg.v5_kv_max_ctx_tokens), dtype=torch.bool)
+        kv = model.allocate_static_kv_cache(1, cfg.kv_max_ctx_tokens, ctx, dtype=torch.float32)
+        key_valid = torch.zeros((1, cfg.kv_max_ctx_tokens), dtype=torch.bool)
 
         pref_n = 6
         key_valid[:, :pref_n] = True
@@ -679,10 +679,10 @@ def test_v5_pre_rope_similarity_kv_eviction_and_ultralong_global_window():
         cur_rope_pos = pref_n
         total_steps = min(dec_in.size(1), 115)
         for t in range(pref_n, total_steps):
-            if cur_cache_pos >= cfg.v5_kv_max_ctx_tokens:
+            if cur_cache_pos >= cfg.kv_max_ctx_tokens:
                 cur_b = max(0, int(kv.tok_bar_buf[0, cur_cache_pos - 1].item()))
                 kept = model.evict_kv_cache(kv, key_valid, cur_bar=cur_b, prefix_len=pref_n)
-                assert kept <= cfg.v5_kv_target_keep
+                assert kept <= cfg.kv_target_keep
                 # Prefix sink intact
                 assert (kv.tok_bar_buf[0, :pref_n] == -1).all()
                 kept_bars = set(kv.tok_bar_buf[0, pref_n:kept].tolist())
@@ -710,7 +710,7 @@ def test_v5_pre_rope_similarity_kv_eviction_and_ultralong_global_window():
         assert kv.eviction_count >= 1
 
 
-def test_v5_chunked_5term_calibration_parity_and_multifinger_masking():
+def test_ws_chunked_5term_calibration_parity_and_multifinger_masking():
     import torch
     from shirabe.dataset import IGNORE_INDEX, WindowVocab, mask_invalid_tick_labels
     from shirabe.x_calibration import (
@@ -1113,7 +1113,7 @@ def test_planner_v2_echo_14ch_project_dot_and_kv_cache_parity():
 # ---------------------------------------------------------------------------
 
 
-def test_v5_phase3_echo_min_sim_tightening_compat_and_kv_parity():
+def test_ws_phase3_echo_min_sim_tightening_compat_and_kv_parity():
     import torch
     from shirabe.dataset import WindowVocab
     from shirabe.model import ShirabeModel
@@ -1123,9 +1123,9 @@ def test_v5_phase3_echo_min_sim_tightening_compat_and_kv_parity():
 
     # Source checkpoint (echo_min_sim=0.05)
     cfg_r3 = _tiny_model_cfg(
-        whole_song_v5=True, v5_enable_global_enc=True, v5_enable_ssm_bias=True, v5_enable_mirror_value=True
+        whole_song=True, enable_global_enc=True, enable_ssm_bias=True, enable_mirror_value=True
     )
-    assert cfg_r3.v5_echo_min_sim == pytest.approx(0.05)
+    assert cfg_r3.echo_min_sim == pytest.approx(0.05)
     m_r3 = ShirabeModel(cfg_r3).eval()
     with torch.no_grad():
         for dl in m_r3.dec_layers:
@@ -1137,21 +1137,21 @@ def test_v5_phase3_echo_min_sim_tightening_compat_and_kv_parity():
 
     # Phase 3 target model tightens echo_min_sim -> 0.28 with ZERO new weight layers
     cfg_p3 = _tiny_model_cfg(
-        whole_song_v5=True, v5_enable_global_enc=True, v5_enable_ssm_bias=True, v5_enable_mirror_value=True
+        whole_song=True, enable_global_enc=True, enable_ssm_bias=True, enable_mirror_value=True
     )
-    cfg_p3.v5_echo_min_sim = 0.28
+    cfg_p3.echo_min_sim = 0.28
     m_p3 = ShirabeModel(cfg_p3).eval()
     ckpt_r3 = {
         "model": m_r3.state_dict(),
         "model_config": cfg_r3.to_dict(),
         "vocab_tokens": vocab.id_to_token,
     }
-    notes = m_p3.load_v4_into_v5(ckpt_r3, vocab.id_to_token)
+    notes = m_p3.load_pretrained_into_whole_song(ckpt_r3, vocab.id_to_token)
     assert notes["new_keys"] == []
     assert notes["dropped_keys"] == []
     assert notes["loaded_keys"] == len(m_p3.state_dict())
 
-    inp = _make_tiny_v5_inputs(num_bars=8, batch_size=1, seed=88)
+    inp = _make_tiny_ws_inputs(num_bars=8, batch_size=1, seed=88)
     dec_in = inp["dec_in"][:, :80]
     dec_seg = inp["dec_seg"][:, :80]
     L = dec_in.size(1)
@@ -1214,7 +1214,7 @@ def test_v5_phase3_echo_min_sim_tightening_compat_and_kv_parity():
         assert float((lo_full - lo_step).abs().max().item()) < 1e-4
 
 
-def test_v5_phase3_lag1_same_copy_calibration_equivariance_selectivity_and_chunking():
+def test_ws_phase3_lag1_same_copy_calibration_equivariance_selectivity_and_chunking():
     import torch
     from shirabe.dataset import IGNORE_INDEX, WindowVocab
     from shirabe.model import build_mirror_tok_lut
@@ -1386,7 +1386,7 @@ def test_v5_phase3_lag1_same_copy_calibration_equivariance_selectivity_and_chunk
     assert torch.allclose(loss_32, 0.5 * (l_c0 + l_c1), atol=1e-6)
 
 
-def test_v5_phase3_bar_repeat_history_corrupt_carry_safety_and_supervision_masking():
+def test_ws_phase3_bar_repeat_history_corrupt_carry_safety_and_supervision_masking():
     from shirabe.dataset import (
         IGNORE_INDEX,
         CarryState,
@@ -1516,10 +1516,10 @@ def test_cuda_graph_decode_matches_incremental_cache(v5):
     if not torch.cuda.is_available():
         pytest.skip("CUDA graph replay requires CUDA")
     torch.manual_seed(73)
-    cfg = _tiny_model_cfg(whole_song_v5=v5, v5_enable_global_enc=v5, v5_enable_ssm_bias=v5,
-                          v5_enable_mirror_value=v5)
+    cfg = _tiny_model_cfg(whole_song=v5, enable_global_enc=v5, enable_ssm_bias=v5,
+                          enable_mirror_value=v5)
     model = ShirabeModel(cfg).cuda().eval()
-    data = _make_tiny_v5_inputs(num_bars=12, batch_size=2, with_ssm=v5)
+    data = _make_tiny_ws_inputs(num_bars=12, batch_size=2, with_ssm=v5)
     ids, seg = data["dec_in"].cuda(), data["dec_seg"].cuda()
     plan = PlanBatch.from_batch(vars(data["plan"]), "cuda")
     with torch.inference_mode():
@@ -1905,8 +1905,8 @@ def test_anti_twitch_weights_and_complexity_sampling():
     assert sw[1] == pytest.approx(1.8 * 1.35 * 1.20, rel=1e-3)
 
 
-def test_v5_echo_min_lag_bars_parity_and_short_lag_blocking() -> None:
-    """Verify `v5_echo_min_lag_bars` keeps full vs static KV-Cache bit-identical and blocks lag < min_lag echoes."""
+def test_echo_min_lag_bars_parity_and_short_lag_blocking() -> None:
+    """Verify `echo_min_lag_bars` keeps full vs static KV-Cache bit-identical and blocks lag < min_lag echoes."""
     import dataclasses
     import torch
     from shirabe.model import ShirabeModel
@@ -1915,13 +1915,13 @@ def test_v5_echo_min_lag_bars_parity_and_short_lag_blocking() -> None:
     torch.manual_seed(2026)
     cfg = dataclasses.replace(
         _tiny_model_cfg(
-            whole_song_v5=True,
-            v5_enable_global_enc=True,
-            v5_enable_ssm_bias=True,  # ssm_bias_proj stays zero-init so Pre-RoPE Echo branch is isolated!
-            v5_enable_mirror_value=True,
+            whole_song=True,
+            enable_global_enc=True,
+            enable_ssm_bias=True,  # ssm_bias_proj stays zero-init so Pre-RoPE Echo branch is isolated!
+            enable_mirror_value=True,
         ),
-        v5_echo_min_lag_bars=8,
-        v5_echo_min_sim=0.10,
+        echo_min_lag_bars=8,
+        echo_min_sim=0.10,
     )
     model = ShirabeModel(cfg).eval()
     model.set_reference_fp32(True)
@@ -1933,7 +1933,7 @@ def test_v5_echo_min_lag_bars_parity_and_short_lag_blocking() -> None:
                 torch.nn.init.normal_(dl.echo_ssm_proj.weight, std=0.5)
                 torch.nn.init.normal_(dl.echo_gate_proj.weight, std=0.2)
 
-    inp = _make_tiny_v5_inputs(num_bars=num_bars, batch_size=1, seed=314)
+    inp = _make_tiny_ws_inputs(num_bars=num_bars, batch_size=1, seed=314)
     dec_in = inp["dec_in"][:, :96]
     dec_seg = inp["dec_seg"][:, :96]
     L = dec_in.size(1)

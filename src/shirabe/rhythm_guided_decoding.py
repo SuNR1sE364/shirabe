@@ -217,9 +217,10 @@ class RhythmGuidedWindowState:
                 cost += 1 if (rem_holds > 0 or rem_moved > 0) else 5
             return cost
 
-        if st.expect == "NEED_BAR":
-            total_onsets = int(self.remaining[0, 0])
-            minimum = st.expected_bars + 1 + 2 * total_onsets
+        if st.expect in ("NEED_BAR", "NEED_STRUCT"):
+            total_onsets = int(self.remaining[max(0, st.bars_emitted - 1), 0])
+            minimum = (st.expected_bars - st.bars_emitted) * st.bar_cost + 1 + 2 * total_onsets
+            minimum += int(st.expect == "NEED_STRUCT")
             _, _, _, cost0, _, _ = st._compute_closure_requirements()
             if st.must_close_before_eos:
                 minimum += cost0 + int(cost0 > 0 and not self.plan.onsets)
@@ -241,7 +242,7 @@ class RhythmGuidedWindowState:
         future = int(self.remaining[b, max(p, 0)]) - int(planned)
         # Each future onset needs POS + at least one TAP. A closure can share
         # that POS, even across BAR. Reprice every candidate after committing it.
-        tail = st.expected_bars - st.bars_emitted + 1 + 2 * future
+        tail = (st.expected_bars - st.bars_emitted) * st.bar_cost + 1 + 2 * future
         spare = steps_remaining - tail
         holds, moved, unmoved, close, needs_pos, _ = st._compute_closure_requirements()
         active = bool(close)
@@ -347,6 +348,23 @@ class RhythmGuidedWindowState:
         mask[tb.bar_id] = mask[tb.eos_id] = False
         if not due and (p < 0 or st.events_at_cur_pos or not mask.any()):
             nxt = self._next_planned_pos(b, p)
+            bar_tick0 = (st.start_bar + b) * tb.ticks_per_bar
+            if st.sustain is not None:
+                # Mandatory stops must bypass the voluntary ARC_MOVE density filter.
+                cur_tick = bar_tick0 + p
+                stop_tick = bar_tick0 + (tb.ticks_per_bar if nxt is None else nxt)
+                for (kind, ch), uid in st.physics.sustain_ids.items():
+                    end_tick = st.sustain.by_id[uid].end_tick
+                    if cur_tick < end_tick < stop_tick:
+                        stop_tick = end_tick
+                    if kind == "arc" and uid in st.sustain.needs_mid_move:
+                        arc = st.physics.active_arcs.get(ch)
+                        if arc is not None and arc.last_ms <= arc.start_ms:
+                            deadline = st.sustain.mid_move_deadline[uid]
+                            if cur_tick < deadline < stop_tick:
+                                stop_tick = deadline
+                if stop_tick < bar_tick0 + tb.ticks_per_bar:
+                    nxt = stop_tick - bar_tick0
             later_close = (
                 (holds + 5 * (moved + unmoved))
                 if final
@@ -363,7 +381,6 @@ class RhythmGuidedWindowState:
                 stop = nxt
             extra_event = 0 if final else (1 if holds else 4)
             if active and self.guidance.allow_inter_onset_sustain and spare >= 1 + later_close + extra_event:
-                bar_tick0 = (st.start_bar + b) * tb.ticks_per_bar
                 bar_ms_row = st._tick_ms_table[b]
                 has_unplanned_hold = bool(holds) and (
                     st.sustain is None

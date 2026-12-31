@@ -1,0 +1,88 @@
+paths:
+  dataset_manifest: "data/charts.csv"
+  processed_dir: "data/processed"
+  sustain_dir: "data/processed/sustain"
+  pred_sustain_dir: "data/processed/predicted_plans"
+  rhythm_cache_dir: "data/processed/rhythm"
+  sample_export_dir: "data/samples"
+  features_dir: "data/features"
+  checkpoints_dir: "checkpoints"
+
+grid:
+  ticks_per_beat: 24
+  beats_per_bar: 4
+  min_sv_segment_ms: 80
+
+features:
+  demucs_model: "htdemucs"
+  demucs_sample_rate: 44100
+  demucs_shifts: 0
+  demucs_overlap: 0.25
+  stft_n_fft: 2048
+  stft_hop_length: 256
+  acoustic_frames_per_beat: 24
+  mert_model: "m-a-p/MERT-v1-95M"
+  mert_sample_rate: 24000
+  mert_frames_per_beat: 12
+  mert_layers: [6, 9, 12]
+  mert_chunk_sec: 30.0
+  mert_margin_sec: 3.0
+  dtype: "float16"
+
+quantization:
+  x_min: -0.50
+  x_max: 1.50
+  x_step_denom: 24
+  y_min: -0.20
+  y_max: 1.65
+  y_step: 0.05
+
+split:
+  seed: 42
+  val_ratio: 0.10
+  test_ratio: 0.05
+
+window:
+  window_bars: 16
+  history_bars: 4
+  ctx_left_bars: 2
+  ctx_right_bars: 2
+  crop_ctx_left_bars: 4
+  crop_ctx_right_bars: 4
+  max_bars: 160
+  max_dec_len: 6144
+  encoder_stride: 4
+
+model:
+  rhythm_conditioned: true
+  sustain_conditioned: true
+  melody_96_dim: 128
+  whole_song: true
+  enable_struct_tokens: true
+  enable_struct_head: true
+  enable_local_echo: true
+  local_echo_lags: [1, 2, 4, 8]
+  local_echo_pos_tol: 6
+  enable_global_enc: true
+  enable_ssm_bias: true
+  enable_mirror_value: true
+  rope_theta_enc: 10000.0
+  rope_theta_dec: 50000.0
+  enc_window_frames: 384
+  global_enc_layers: 2
+  global_max_full_bars: 180
+  global_window_frames: 512
+  cross_window_bars: 8
+  mirror_bottleneck: 128
+  mirror_start_layer: 2
+  echo_min_sim: 0.28
+  echo_min_lag_bars: 16
+  kv_max_ctx_tokens: 6144
+  kv_target_keep: 4608
+  kv_keep_recent_bars: 32
+  d_model: 512
+  nhead: 8
+  enc_layers: 4
+  dec_layers: 6
+  dim_feedforward: 2048
+  dropout: 0.15

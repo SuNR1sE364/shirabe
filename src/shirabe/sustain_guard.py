@@ -29,6 +29,7 @@ class SustainGuard:
         # commit() defers binding to pending_role so the model's role_head resolves it
         # using the exact post-START decoder hidden state before the next mask query.
         self.pending_role: tuple[str, int, list[tuple[int, str | None]]] | None = None
+        self.mid_move_deadline: dict[str, int] = {}
         self.needs_mid_move: set[str] = set()
         lo = state.start_bar * 96
         for e in plan.events:
@@ -53,6 +54,13 @@ class SustainGuard:
                 )
                 if sum(k for _, k in pts) < 2:
                     self.needs_mid_move.add(e.id)
+                    for k in range(e.end_tick - 1, e.start_tick, -1):
+                        ms = round(state.grid.beat_to_ms((k - state.tick_shift) / 24))
+                        if max(0, s_ms) < max(0, ms) < max(0, e_ms):
+                            self.mid_move_deadline[e.id] = k
+                            break
+                    else:
+                        raise ValueError(f"No interior millisecond for {e} ({s_ms=} {e_ms=})")
 
             if e.start_tick < lo:
                 keys = [k for k, uid in state.physics.sustain_ids.items() if uid == e.id]
@@ -221,8 +229,11 @@ class SustainGuard:
                         blocked_tids.append(ends[channel])
                         if kind == "arc":
                             if uid in self.needs_mid_move and obj.last_ms <= obj.start_ms:
-                                limit = min(limit, e_end - 1)
-                                if at_pos and t == e_end - 1:
+                                mid_dl = self.mid_move_deadline[uid]
+                                limit = min(limit, mid_dl)
+                                if at_pos and cur_ms >= self._tick_to_ms(st, e_end):
+                                    blocked_tids.append(tb.arc_move_color_to_tid[channel])
+                                elif at_pos and t == mid_dl:
                                     due.append(tb.arc_move_color_to_tid[channel])
                             elif at_pos:
                                 # Block optional interior ARC_MOVE if step is micro-short (<6t or <65ms, non-snap)

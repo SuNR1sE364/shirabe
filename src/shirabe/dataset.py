@@ -75,13 +75,20 @@ class WindowConfig:
         return self.total_audio_bars * self.enc_frames_per_bar
 
 
+STRUCT_LOCAL_LAGS: tuple[int, ...] = (1, 2, 4, 8)
+STRUCT_TOKENS: tuple[str, ...] = (
+    "STRUCT_NEW", "STRUCT_LOC_1", "STRUCT_LOC_2", "STRUCT_LOC_4", "STRUCT_LOC_8",
+    "STRUCT_ECHO_FAR", "STRUCT_ECHO_VAR",
+)
+
+
 class WindowVocab:
     """Extends the 331-token ArcaeaTokenizer vocabulary with window prefix control tokens.
 
     Invariant: IDs [0, base_vocab_size) are 1:1 identical to ArcaeaTokenizer / vocab.json.
     """
 
-    def __init__(self, tokenizer: ArcaeaTokenizer | None = None):
+    def __init__(self, tokenizer: ArcaeaTokenizer | None = None, *, include_struct_tokens: bool = False):
         self.tokenizer = tokenizer or ArcaeaTokenizer()
         self.base_vocab_size = self.tokenizer.vocab_size
         self.id_to_token: list[str] = list(self.tokenizer.id_to_token)
@@ -101,6 +108,11 @@ class WindowVocab:
                 "GEN_START",
             ]
         )
+        if include_struct_tokens:
+            if len(self.id_to_token) + len(extra_tokens) != 350:
+                raise ValueError("STRUCT requires the 350-token vocabulary")
+            extra_tokens.extend(STRUCT_TOKENS)
+        self._include_struct_tokens = include_struct_tokens
         for tok in extra_tokens:
             if tok in self.token_to_id:
                 raise ValueError(f"Duplicate extended token: {tok!r}")
@@ -163,18 +175,67 @@ class WindowVocab:
         self.target_allowed_mask: np.ndarray = np.zeros(self.vocab_size, dtype=bool)
         self.target_allowed_mask[self.eos_id] = True
         self.target_allowed_mask[self.bar_id] = True
-        for tid in self.pos_ids | self.note_event_ids | self.coord_ids:
+        for tid in self.pos_ids | self.note_event_ids | self.coord_ids | self.struct_ids:
             self.target_allowed_mask[tid] = True
 
     @property
     def vocab_size(self) -> int:
         return len(self.id_to_token)
 
+    @property
+    def include_struct_tokens(self) -> bool:
+        return self._include_struct_tokens
+
+    has_struct_tokens = include_struct_tokens
+
+    @property
+    def struct_index_to_id(self) -> tuple[int, ...]:
+        return tuple(self.token_to_id[t] for t in STRUCT_TOKENS) if self.has_struct_tokens else ()
+
+    @property
+    def struct_ids(self) -> frozenset[int]:
+        return frozenset(self.struct_index_to_id)
+
+    @property
+    def struct_id_to_index(self) -> dict[int, int]:
+        return {tid: i for i, tid in enumerate(self.struct_index_to_id)}
+
+    @property
+    def struct_loc_ids(self) -> dict[int, int]:
+        return dict(zip(STRUCT_LOCAL_LAGS, self.struct_index_to_id[1:5]))
+
+    @property
+    def struct_new_id(self) -> int | None:
+        return self.token_to_id.get("STRUCT_NEW")
+
+    @property
+    def struct_echo_far_id(self) -> int | None:
+        return self.token_to_id.get("STRUCT_ECHO_FAR")
+
+    @property
+    def struct_echo_var_id(self) -> int | None:
+        return self.token_to_id.get("STRUCT_ECHO_VAR")
+
+    @classmethod
+    def for_model_config(cls, cfg, tokenizer=None):
+        vocab = cls(tokenizer, include_struct_tokens=cfg.enable_struct_tokens)
+        if vocab.vocab_size != cfg.vocab_size:
+            raise ValueError(f"Vocabulary size mismatch: {vocab.vocab_size} != {cfg.vocab_size}")
+        return vocab
+
+    @classmethod
+    def from_vocab_tokens(cls, vocab_tokens, tokenizer=None):
+        tokens = list(vocab_tokens)
+        vocab = cls(tokenizer, include_struct_tokens=len(tokens) == 357)
+        if vocab.id_to_token != tokens:
+            raise ValueError("WindowVocab token mismatch")
+        return vocab
+
     def decoder_time_config(self, window_bars: int) -> dict[str, int]:
-        """Persist the actual vocabulary mapping with model checkpoints."""
+        """Persist the actual vocabulary mapping with R4-A checkpoints."""
         first = self.token_to_id["POS_0"]
         if [self.token_to_id[f"POS_{i}"] for i in range(96)] != list(range(first, first + 96)):
-            raise ValueError("The model requires contiguous POS_0..POS_95 IDs")
+            raise ValueError("R4-A requires contiguous POS_0..POS_95 IDs")
         return dict(time_bars=window_bars, time_bar_id=self.bar_id, time_pos_start=first)
 
     def bpm_to_token_id(self, bpm: float) -> int:
@@ -467,6 +528,10 @@ def build_window_sequences(
     if start_bar < 0 or start_bar >= num_bars or end_bar <= start_bar:
         raise ValueError(f"Invalid window [{start_bar}, {end_bar}) for num_bars={num_bars}")
 
+    if vocab.has_struct_tokens:
+        for bar in bar_slices[:end_bar]:
+            if len(bar) < 2 or bar[0] != vocab.bar_id or bar[1] not in vocab.struct_ids:
+                raise ValueError("Expected BAR + STRUCT in each window bar")
     target_parts = [bar_slices[b] for b in range(start_bar, end_bar)]
     target_tokens = [int(t) for arr in target_parts for t in arr]
     target_tokens.append(vocab.eos_id)
@@ -1655,7 +1720,7 @@ def collate_window_batch(batch: list[dict[str, Any]], pad_id: int = 0) -> dict[s
 
 
 # ---------------------------------------------------------------------------
-# Shirabe-1 Whole-Song Dataset (full-song and long-crop sampling)
+# Shirabe-1 Whole-Song Dataset (70% full song + 30% random 48-112b crop)
 # ---------------------------------------------------------------------------
 
 
@@ -1675,6 +1740,7 @@ class WholeSongConfig:
     bar_repeat_max_bars: int = 4
     bar_repeat_mirror_ratio: float = 0.15
     compute_lag1_targets: bool = False
+    enable_struct_tokens: bool = False
     lag1_lo_aud_sharp_thresh: float = 0.1875
     lag1_hi_rhy_f1_thresh: float = 0.60
     lag1_sky_x_band_bins: int = 2
@@ -1696,9 +1762,90 @@ class WholeSongConfig:
     p3_raw_onset_noise_std: float = 0.0
     p3_raw_onset_fp_prob: float = 0.0
 
+    short_sg_weight: float = 1.
+    long_sg_weight: float = 1.
+    struct_loss_weight: float = 1.
+    bar_repeat_overload_only: bool = False
+    compute_fast_single: bool = False
+
+    def __post_init__(self):
+        for key in ("short_sg_weight", "long_sg_weight", "struct_loss_weight"):
+            _check_weight(getattr(self, key), key)
+        if type(self.bar_repeat_overload_only) != bool or type(self.compute_fast_single) != bool:
+            raise ValueError("Expected boolean overload and fast single switches")
+        if type(self.bar_repeat_max_bars) != int or self.bar_repeat_max_bars < 0:
+            raise ValueError("Invalid bar_repeat_max_bars")
+        if not 0 <= self.bar_repeat_corrupt_prob <= 1 or not 0 <= self.bar_repeat_mirror_ratio <= 1:
+            raise ValueError("Invalid bar repeat probabilities")
+
     @property
     def enc_frames_per_bar(self) -> int:
         return self.acoustic_frames_per_bar // self.encoder_stride
+
+
+def compute_causal_struct_labels(
+    bar_slices: Sequence[Sequence[int]],
+    vocab: WindowVocab,
+    s_p4: np.ndarray,
+    invalid_ticks: Sequence[tuple[int, int]] = (),
+) -> list[int]:
+    """Return one STRUCT token ID per bar using only past chart events."""
+    from .coherence_metrics import extract_chart_events
+
+    n = len(bar_slices)
+    if not vocab.has_struct_tokens or s_p4.shape != (n, n):
+        raise ValueError("Expected STRUCT vocabulary and square per-bar S_p4")
+    parsed = extract_chart_events([t for bar in bar_slices for t in bar], vocab, num_bars=n)
+    direct = [set() for _ in range(n)]
+    mirrored = [set() for _ in range(n)]
+    ticks = [set() for _ in range(n)]
+    counts = [0] * n
+    for event in parsed.onsets:
+        b, pos = divmod(event.tick, 96)
+        direct[b].add((pos, event.exact_key))
+        mirrored[b].add((pos, event.exact_mirror_key))
+        ticks[b].add(pos)
+        counts[b] += 1
+    valid = [not any(a < (b + 1) * 96 and z > b * 96 for a, z in invalid_ticks) for b in range(n)]
+    loc = vocab.struct_loc_ids
+    labels = [vocab.struct_new_id] * n
+    scores = np.zeros((n, n), dtype=np.float32)
+    for b in range(n):
+        if not valid[b]:
+            continue
+        strong = []
+        variation = False
+        for k in range(b):
+            if not valid[k] or not direct[k]:
+                continue
+            shared = ticks[b] & ticks[k]
+            if not shared:
+                continue
+            matches = max(len(direct[b] & direct[k]), len(direct[b] & mirrored[k]))
+            exact = 2 * matches / (len(direct[b]) + len(direct[k]))
+            shared_size = sum(pos in shared for pos, _ in direct[b]) + sum(pos in shared for pos, _ in direct[k])
+            # Shared-onset geometry can rescue a phrase with added or removed notes.
+            overlap = 2 * len(shared) / (len(ticks[b]) + len(ticks[k]))
+            g = max(exact, 2 * matches / shared_size * overlap)
+            scores[b, k] = g
+            lag = b - k
+            far = lag >= 16 and s_p4[b, k] >= 0.35
+            if counts[b] < 3 or not (far or lag in loc):
+                continue
+            if g >= 0.65:
+                if far:
+                    labels[b] = vocab.struct_echo_far_id
+                    continue
+                history = [scores[b-i, k-i] for i in range(min(lag, k+1))]
+                strong.append((labels[b-1] == loc[lag], sum(history) / lag, lag))
+            elif g >= 0.38 and (far or overlap >= 0.5 or s_p4[b, k] >= 0.35):
+                variation = True
+        if labels[b] != vocab.struct_echo_far_id:
+            if strong:
+                labels[b] = loc[max(strong)[2]]
+            elif variation:
+                labels[b] = vocab.struct_echo_var_id
+    return labels
 
 
 def mask_invalid_tick_labels(
@@ -1745,7 +1892,11 @@ def mask_invalid_tick_labels(
         if cur_bar < 0:
             continue
 
-        if lbl_tid in vocab.pos_ids:
+        if lbl_tid in vocab.struct_ids:
+            lo = (start_bar + cur_bar) * 96
+            if any(a < lo + 96 and b > lo for a, b in invalid_ticks):
+                out[i] = IGNORE_INDEX
+        elif lbl_tid in vocab.pos_ids:
             next_pos = int(vocab.id_to_token[lbl_tid][4:])
             abs_tk = (start_bar + cur_bar) * 96 + next_pos
             if _in_invalid(abs_tk):
@@ -1901,6 +2052,7 @@ def apply_bar_repeat_history_corrupt(
     prob: float,
     max_bars: int = 4,
     mirror_ratio: float = 0.15,
+    bar_repeat_overload_only: bool = False,
     invalid_target_bars: np.ndarray | None = None,
     rng: np.random.Generator,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
@@ -1913,12 +2065,20 @@ def apply_bar_repeat_history_corrupt(
     Masks all supervision (`labels`, `role_targets`, `other_mask`) inside the synthetic `bar b-1`
     while keeping `bar b`'s real official break-variation supervision 100% intact.
     """
+    if type(bar_repeat_overload_only) != bool or not 0 <= prob <= 1 or not 0 <= mirror_ratio <= 1:
+        raise ValueError("Invalid bar repeat options")
+    if type(max_bars) != int or max_bars < 0 or not 0 <= prefix_len <= len(dec_in):
+        raise ValueError("Invalid bar repeat bounds")
+    if dec_in.ndim != 1 or any(a.shape[:1] != dec_in.shape for a in (labels, role_targets, role_legal, other_mask)):
+        raise ValueError("Misaligned bar repeat supervision")
     if prob <= 0.0 or max_bars <= 0:
         return dec_in, labels, role_targets, role_legal, other_mask, 0
 
     target_part = dec_in[prefix_len:]
     rel_bar_starts = np.flatnonzero(target_part == vocab.bar_id)
     n_bars = len(rel_bar_starts)
+    if bar_repeat_overload_only and len(carry_before_bars) < n_bars:
+        raise ValueError("Missing carry states for overload history")
     if n_bars < 3:
         return dec_in, labels, role_targets, role_legal, other_mask, 0
 
@@ -1960,7 +2120,14 @@ def apply_bar_repeat_history_corrupt(
     used_bars: set[int] = set()
     n_corrupted = 0
 
-    cand_bars = list(range(2, n_bars))
+    if vocab.has_struct_tokens and any(
+        end-start < 2 or dec_in[start+1] not in vocab.struct_ids
+        for start, end in zip(bar_starts, bar_ends)
+    ):
+        raise ValueError("Expected BAR followed by STRUCT")
+    if invalid_target_bars is not None and invalid_target_bars.shape != (n_bars,):
+        raise ValueError("Expected one invalid flag per bar")
+    cand_bars = list(range(3 if bar_repeat_overload_only else 2, n_bars))
     rng.shuffle(cand_bars)
 
     for b in cand_bars:
@@ -1984,6 +2151,60 @@ def apply_bar_repeat_history_corrupt(
         if len(pb0["sig"]) < 2 or len(pb2["sig"]) < 2 or len(pb1["sig"]) < 2:
             continue
         if _sig_f1(pb0["sig"], pb2["sig"]) >= 0.60 or _sig_f1(pb0["sig"], pb1["sig"]) >= 0.60:
+            continue
+
+        if bar_repeat_overload_only:
+            source = parsed[b-3]
+            if b-3 in used_bars or (invalid_target_bars is not None and invalid_target_bars[b-3]):
+                continue
+            if len(source["sig"]) < 2 or _sig_f1(pb0["sig"], source["sig"]) >= .60:
+                continue
+            mirror = rng.random() < mirror_ratio
+            # Stage both edits atomically. Sustain events never move, including open chains.
+            staged = []
+            for j in (b-2, b-1):
+                dst = parsed[j]
+                seg = dec_in[bar_starts[j]:bar_ends[j]].copy()
+                aligned = 0
+                for pos, taps in dst["taps"].items():
+                    ref = source["taps"].get(pos, ())
+                    lanes = [5-l if mirror else l for _, l in ref]
+                    if len(ref) != len(taps) or set(lanes).intersection(dst["active_holds_at_pos"].get(pos, ())):
+                        continue
+                    for (offset, _), lane in zip(taps, sorted(lanes)):
+                        seg[offset] = tap_lane_to_tid[lane]
+                        aligned += 1
+                for pos, ats in dst["arctaps"].items():
+                    ref = source["arctaps"].get(pos, ())
+                    if len(ref) != len(ats):
+                        continue
+                    for (xi, yi, _, _), (_, _, xb, yb) in zip(ats, reversed(ref) if mirror else ref):
+                        seg[xi] = x_bin_to_tid[max_x-xb if mirror else xb]
+                        seg[yi] = y_bin_to_tid[yb]
+                        aligned += 1
+                if 2*aligned < .60*(len(source["sig"])+len(dst["sig"])):
+                    break
+                if vocab.has_struct_tokens:
+                    seg[1] = vocab.struct_loc_ids[1]
+                staged.append(seg)
+            if len(staged) != 2:
+                continue
+            if not copied:
+                dec_out, lbl_out, rtgt_out, rleg_out, oth_out = (
+                    a.copy() for a in (dec_in, labels, role_targets, role_legal, other_mask))
+                copied = True
+            for j, seg in enumerate(staged, b-2):
+                start, end = bar_starts[j], bar_ends[j]
+                dec_out[start:end] = seg
+                lbl_out[start:end-1] = IGNORE_INDEX
+                oth_out[start:end-1] = False
+                rtgt_out[start:end] = IGNORE_INDEX
+                rleg_out[start:end] = False
+            start = bar_starts[b]
+            if vocab.has_struct_tokens and lbl_out[start] != IGNORE_INDEX:
+                lbl_out[start] = dec_out[start+1] = vocab.struct_new_id
+            used_bars.update(range(b-3, b+1))
+            n_corrupted += 1
             continue
 
         s1, e1 = int(bar_starts[b - 1]), int(bar_ends[b - 1])
@@ -2215,6 +2436,91 @@ def apply_arc_anti_twitch_weights(
     return out
 
 
+def _check_weight(value, name):
+    if type(value) not in (float, int) or not np.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be finite and positive: {value!r}")
+
+
+def free_point_runs(tokens, vocab, active=None, gap=7):
+    """Yield runs of (label offset, X token or None, true sky) on the target grid."""
+    if tokens.ndim != 1 or type(gap) is not int or gap < 1:
+        raise ValueError("Expected 1D tokens and positive integer gap")
+    if active is not None and (active.ndim != 1 or active.dtype != np.bool_):
+        raise ValueError("Expected 1D boolean sustain mask indexed by tick")
+    pos = vocab.token_to_id["POS_0"]
+    taps = {vocab.token_to_id[f"TAP_{i}"] for i in range(1, 5)}
+    at = vocab.token_to_id["ARCTAP"]
+    ys = {vocab.token_to_id[f"Y_{i}"]: vocab.tokenizer.dequantize_y(i)
+          for i in range(vocab.tokenizer.cfg.num_y_bins)}
+    xs = {vocab.token_to_id[f"X_{i}"] for i in range(vocab.tokenizer.cfg.num_x_bins)}
+    bar = tick = -1
+    points = {}
+    for i, tid in enumerate(tokens.tolist()):
+        if tid == vocab.bar_id:
+            bar += 1
+            tick = -1
+        elif pos <= tid < pos + 96 and bar >= 0:
+            tick = bar * 96 + tid - pos
+        elif tick >= 0 and (tid in taps or tid == at):
+            points.setdefault(tick, []).append(i)
+    run = []
+    prev = -gap-1
+    for tick, indices in points.items():
+        if active is not None and tick >= len(active):
+            raise ValueError(f"Sustain mask ends before tick {tick}")
+        blocked = len(indices) != 1 or (active is not None and active[tick])
+        if run and (blocked or tick-prev > gap):
+            yield run
+            run = []
+        if blocked:
+            continue
+        i = indices[0]
+        prev = tick
+        if tokens[i] == at:
+            if i+2 >= len(tokens) or tokens[i+1] not in xs or tokens[i+2] not in ys:
+                raise ValueError(f"Malformed ARCTAP at {i}")
+            run.append((i, tokens[i+1], ys[tokens[i+2]] > .25))
+        else:
+            run.append((i, None, False))
+    if run:
+        yield run
+
+
+def mixed_runs(tokens, vocab, active):
+    for run in free_point_runs(tokens, vocab, active):
+        if 0 < sum(p[2] for p in run) < len(run):
+            yield run
+
+
+def apply_interaction_token_weights(weights, labels, vocab, active_sustain_mask=None, *,
+                                    short_sg_weight=1., long_sg_weight=1., struct_loss_weight=1.,
+                                    clean_tokens=None):
+    if weights.shape != labels.shape or labels.ndim != 1 or weights.dtype.kind != "f":
+        raise ValueError("Expected aligned 1D floating weights and labels")
+    for w in (short_sg_weight, long_sg_weight, struct_loss_weight):
+        _check_weight(w, "interaction weight")
+    out = weights.copy()
+    if vocab.has_struct_tokens and struct_loss_weight != 1:
+        out[np.isin(labels, list(vocab.struct_ids))] *= struct_loss_weight
+    tokens = labels if clean_tokens is None else clean_tokens
+    if tokens.shape != labels.shape:
+        raise ValueError("Clean targets must align with labels")
+    for run in mixed_runs(tokens, vocab, active_sustain_mask):
+        if 3 <= len(run) <= 9:
+            factor = short_sg_weight
+        elif len(run) >= 16:
+            factor = long_sg_weight
+        else:
+            continue
+        for j, (i, x, _) in enumerate(run):
+            if x is not None:
+                out[i:i+3] *= factor
+            elif (j and run[j-1][2]) or (j+1 < len(run) and run[j+1][2]):
+                out[i] *= factor
+    out[labels == IGNORE_INDEX] = weights[labels == IGNORE_INDEX]
+    return out
+
+
 def compute_whole_song_sample_weights(
     dataset: "ArcaeaWholeSongDataset",
     constant_weights: Sequence[dict[str, float]] | None = None,
@@ -2224,6 +2530,14 @@ def compute_whole_song_sample_weights(
 ) -> list[float]:
     """Compute per-chart sampling weights for whole-song training with BPM, pattern complexity,
     and per-song exposure caps."""
+    _check_weight(max_song_weight_ratio, "max_song_weight_ratio")
+    hits = {"rich_short_sg": 0, "rich_long_sg": 0}
+    allowed = {"staggered", "double_hold_or_mixed", "out_of_bounds_arc", "rich_sky_x", *hits}
+    for k, value in (complexity_weights or {}).items():
+        if k not in allowed:
+            raise ValueError(f"Unknown complexity key {k}")
+        _check_weight(value, k)
+    dataset.sg_hits = hits
     raw: list[float] = []
     vocab = dataset.vocab
     x_out_tids = {
@@ -2287,6 +2601,16 @@ def compute_whole_song_sample_weights(
                     mult = max(mult, w_out_arc)
                 if sky_tot >= 16 and (sky_non3 / float(sky_tot)) >= 0.30 and w_rich_sky > 1.0:
                     mult = max(mult, w_rich_sky)
+            if hits.keys() & complexity_weights.keys():
+                runs = list(mixed_runs(np.concatenate(ch.bar_slices), vocab, (v.A_arc != 0) | (v.A_hold != 0)))
+                short = sum(3 <= len(r) <= 9 for r in runs)
+                long = [r for r in runs if len(r) >= 16]
+                if short >= 8 or 10 * short >= len(ch.bar_slices):
+                    hits["rich_short_sg"] += 1
+                    w *= complexity_weights.get("rich_short_sg", 1.)
+                if len(long) >= 2 or any(len({x for _, x, sky in r if sky}) >= 3 for r in long):
+                    hits["rich_long_sg"] += 1
+                    w *= complexity_weights.get("rich_long_sg", 1.)
             w *= mult
         raw.append(max(1e-4, w))
 
@@ -2342,7 +2666,18 @@ class ArcaeaWholeSongDataset(Dataset[dict[str, Any]]):
         self.raw_onset_scores: list[np.ndarray | None] = []
         self.plans: list[SongRhythmPlan] = []
 
+        if cfg.enable_struct_tokens != vocab.has_struct_tokens:
+            raise ValueError("WholeSongConfig and vocabulary disagree on STRUCT")
+        self.struct_labels = []
         for ch in self.charts:
+            if cfg.enable_struct_tokens:
+                ssm = self.ram_cache.get_ssm(ch.feature_path, ch.num_bars, ch.invalid_ticks) if self.ram_cache else None
+                if ssm is None:
+                    ac, me, mt = self._get_cache().get(ch.feature_path)
+                    ac, me, mt, _, _ = self._slice_span_audio(ac, me, mt, ch.num_bars, 0, ch.num_bars, 0, 0)
+                    ssm = compute_audio_ssm(me, ac, audio_valid_from_meta(mt), invalid_intervals=ch.invalid_ticks)
+                    self._full_ssm_cache[ch.chart_key] = ssm
+                self.struct_labels.append(compute_causal_struct_labels(ch.bar_slices, vocab, ssm.S_p4, ch.invalid_ticks))
             p = SongSustainPlan.load(self.sustain_dir / f"{ch.chart_key}.plan.json")
             if cfg.sustain_arc_only:
                 p = p.arc_only()
@@ -2528,7 +2863,7 @@ class ArcaeaWholeSongDataset(Dataset[dict[str, Any]]):
         carry_state = carry_list[start_bar]
         dummy_prefix = build_prefix_tokens(self.vocab, chart.const_tid, chart.bpm_base, [], carry_state)
         max_target_toks = self.cfg.max_dec_len + 1 - len(dummy_prefix) - 1  # reserve 1 for EOS
-        bar_lens = [len(bar_slices[b]) for b in range(start_bar, end_bar)]
+        bar_lens = [len(bar_slices[b]) + int(self.cfg.enable_struct_tokens) for b in range(start_bar, end_bar)]
         cum = 0
         fit_bars = 0
         for bl in bar_lens:
@@ -2605,7 +2940,13 @@ class ArcaeaWholeSongDataset(Dataset[dict[str, Any]]):
             acoustic, mert = ac_clean, me_clean
 
         prefix = build_prefix_tokens(self.vocab, chart.const_tid, win_bpm, [], carry_state)
-        target_tokens = [int(t) for b in range(start_bar, end_bar) for t in bar_slices[b]]
+        target_tokens = []
+        for b in range(start_bar, end_bar):
+            bar = bar_slices[b]
+            if self.cfg.enable_struct_tokens:
+                target_tokens.extend((self.vocab.bar_id, self.struct_labels[idx][b]))
+                bar = bar[1:]
+            target_tokens.extend(map(int, bar))
         target_tokens.append(self.vocab.eos_id)
         full_seq = prefix + target_tokens
         prefix_len = len(prefix)
@@ -2632,9 +2973,10 @@ class ArcaeaWholeSongDataset(Dataset[dict[str, Any]]):
         )
 
         dec_in = dec_in_clean
+        n_repeated = 0
         if self.training and self.cfg.bar_repeat_corrupt_prob > 0.0:
             inv_tgt_bars = ssm.invalid_source_bars[ctx_left : ctx_left + target_bars]
-            dec_in, labels, r_tgt, r_legal, other_mask, _ = apply_bar_repeat_history_corrupt(
+            dec_in, labels, r_tgt, r_legal, other_mask, n_repeated = apply_bar_repeat_history_corrupt(
                 dec_in,
                 labels,
                 r_tgt,
@@ -2643,6 +2985,7 @@ class ArcaeaWholeSongDataset(Dataset[dict[str, Any]]):
                 prefix_len=prefix_len,
                 carry_before_bars=carry_list[start_bar:end_bar],
                 vocab=self.vocab,
+                bar_repeat_overload_only=self.cfg.bar_repeat_overload_only,
                 prob=self.cfg.bar_repeat_corrupt_prob,
                 max_bars=self.cfg.bar_repeat_max_bars,
                 mirror_ratio=self.cfg.bar_repeat_mirror_ratio,
@@ -2668,7 +3011,8 @@ class ArcaeaWholeSongDataset(Dataset[dict[str, Any]]):
                 multi_snap_weight=self.cfg.multi_snap_weight,
             )
 
-        if self.training and self.cfg.input_corrupt_prob > 0.0:
+        if (self.training and self.cfg.input_corrupt_prob > 0.0
+                and not (n_repeated and self.cfg.bar_repeat_overload_only)):
             corrupted_target = _corrupt_history_tokens(
                 dec_in[prefix_len:].tolist(), self.vocab, self.cfg.input_corrupt_prob, rng
             )
@@ -2706,6 +3050,22 @@ class ArcaeaWholeSongDataset(Dataset[dict[str, Any]]):
                 arc_x_band_bins=self.cfg.subbar_loop_arc_x_band_bins,
                 arc_min_move_bins=self.cfg.subbar_loop_arc_min_move_bins,
             )
+
+        if self.cfg.compute_fast_single or any(w != 1 for w in (
+            self.cfg.short_sg_weight, self.cfg.long_sg_weight, self.cfg.struct_loss_weight
+        )):
+            from .x_calibration import build_arctap_fast_single_mask
+            view = sp.window(start_bar * 96, end_bar * 96)
+            active = (view.A_hold != 0) | (view.A_arc != 0)
+            clean = np.asarray(full_seq[1:], dtype=np.int64)
+            clean[:prefix_len-1] = IGNORE_INDEX
+            arc_chain_w = apply_interaction_token_weights(
+                arc_chain_w, labels, self.vocab, active, clean_tokens=clean,
+                short_sg_weight=self.cfg.short_sg_weight, long_sg_weight=self.cfg.long_sg_weight,
+                struct_loss_weight=self.cfg.struct_loss_weight)
+            if self.cfg.compute_fast_single:
+                subbar_extra["arctap_fast_single_mask"] = build_arctap_fast_single_mask(
+                    dec_in_clean, dec_seg, labels, self.vocab, active_sustain_mask=active)
 
         sfeat = sp.window_features(
             start_bar, target_bars, ctx_left, ctx_right, raw_onset_scores=self.raw_onset_scores[idx]
@@ -2783,6 +3143,11 @@ class ArcaeaWholeSongDataset(Dataset[dict[str, Any]]):
 
 def collate_whole_song_batch(batch: list[dict[str, Any]], pad_id: int = 0) -> dict[str, torch.Tensor]:
     """Collate variable-bar & variable-token whole-song samples (zero-copy fast path for B=1)."""
+    for item in batch:
+        if "arctap_fast_single_mask" in item:
+            mask = item["arctap_fast_single_mask"]
+            if mask.dtype != np.bool_ or mask.shape != item["labels"].shape:
+                raise ValueError("Expected boolean fast mask aligned with labels")
     bsz = len(batch)
     if bsz == 1:
         item = batch[0]
@@ -2819,6 +3184,8 @@ def collate_whole_song_batch(batch: list[dict[str, Any]], pad_id: int = 0) -> di
             "other_onset_mask": torch.from_numpy(item["other_onset_mask"]).unsqueeze(0),
             "const_ids": torch.tensor([int(item["const_id"])], dtype=torch.long),
         }
+        if "arctap_fast_single_mask" in item:
+            out["arctap_fast_single_mask"] = torch.from_numpy(item["arctap_fast_single_mask"])[None]
         if "lag1_group" in item:
             for k in ("lag1_group", "lag1_same_bits", "lag1_prev_x", "lag1_y_same", "lag1_hi_rhy_lo_aud"):
                 out[k] = torch.from_numpy(item[k]).unsqueeze(0)
@@ -2948,6 +3315,11 @@ def collate_whole_song_batch(batch: list[dict[str, Any]], pad_id: int = 0) -> di
         "other_onset_mask": other_onset_mask,
         "const_ids": torch.tensor([int(b["const_id"]) for b in batch], dtype=torch.long),
     }
+    if any("arctap_fast_single_mask" in b for b in batch):
+        if not all("arctap_fast_single_mask" in b for b in batch):
+            raise ValueError("Inconsistent fast single masks")
+        out["arctap_fast_single_mask"] = torch.nn.utils.rnn.pad_sequence(
+            [torch.from_numpy(b["arctap_fast_single_mask"]) for b in batch], batch_first=True, padding_value=False)
     if has_lag1:
         out["lag1_group"] = lag1_group
         out["lag1_same_bits"] = lag1_same_bits

@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "shirabe"
-version = "1.0.0"
-description = "Shirabe-1 whole-song audio-to-AFF chart generation and training"
+version = "1.1.0"
+description = "Shirabe-1.1 whole-song audio-to-AFF chart generation and training"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]

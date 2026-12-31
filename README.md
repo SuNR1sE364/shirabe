@@ -4,7 +4,7 @@
 
 **Shirabe** 是一个全曲自动写谱模型与工具链，可直接从音频文件与目标定数生成符合规范、可游玩的 `.aff` 谱面。
 
-首个公开版本为 **Shirabe-1**，采用「**Rhythm-V3** 采音 → 持续物件规划 → 全曲排键与约束解码」三阶段架构，能够在全曲范围内兼顾节奏贴合度、乐段呼应与双手物理可玩性。
+当前最新版本为 **Shirabe-1.1**（兼容 **Shirabe-1** 权重），采用「**Rhythm-V3** 采音（含 96-tick 网格融合）→ 持续物件规划 → 全曲排键与约束解码」三阶段架构，在全曲范围内兼顾节奏贴合度、显式小节结构与双通道乐段呼应，以及双手物理可玩性。
 
 ## 核心功能
 
@@ -36,19 +36,19 @@ python -m pip install .
 
 ## 获取模型权重
 
-模型权重托管于 Hugging Face：[SuNR1sE364/Shirabe-1](https://huggingface.co/SuNR1sE364/Shirabe-1)（模型架构详情亦见模型仓库主页；后续版本将收录于 [Shirabe 合集](https://huggingface.co/collections/SuNR1sE364/shirabe-6b349f1340873a463ec14446)）。可通过 Hugging Face CLI 一键下载至默认目录，或手动下载并放入 `checkpoints/Shirabe-1/`：
+模型权重托管于 Hugging Face（收录于 [Shirabe 合集](https://huggingface.co/collections/SuNR1sE364/shirabe-6b349f1340873a463ec14446)，旧版亦见 [SuNR1sE364/Shirabe-1](https://huggingface.co/SuNR1sE364/Shirabe-1)）。可通过 Hugging Face CLI 一键下载 `SuNR1sE364/Shirabe-1.1` 至默认目录，或手动下载并放入 `checkpoints/Shirabe-1.1/`：
 
 ```bash
-hf download SuNR1sE364/Shirabe-1 rhythm.pt planner.pt placement.pt --local-dir checkpoints/Shirabe-1
+hf download SuNR1sE364/Shirabe-1.1 rhythm.pt planner.pt placement.pt --local-dir checkpoints/Shirabe-1.1
 ```
 
 （也可通过命令行参数分别指定权重路径）
 
 | 文件 | 作用 | 默认路径 |
 | --- | --- | --- |
-| `rhythm.pt` | 阶段一：**Rhythm-V3** 采音模型权重 | `checkpoints/Shirabe-1/rhythm.pt` |
-| `planner.pt` | 阶段二：全曲持续物件（Arc / Hold）规划器 | `checkpoints/Shirabe-1/planner.pt` |
-| `placement.pt` | 阶段三：全曲排键模型 | `checkpoints/Shirabe-1/placement.pt` |
+| `rhythm.pt` | 阶段一：**Rhythm-V3** 采音模型权重 | `checkpoints/Shirabe-1.1/rhythm.pt` |
+| `planner.pt` | 阶段二：全曲持续物件（Arc / Hold）规划器 | `checkpoints/Shirabe-1.1/planner.pt` |
+| `placement.pt` | 阶段三：全曲排键模型 | `checkpoints/Shirabe-1.1/placement.pt` |
 
 权重均使用 PyTorch 字典格式存储，加载时默认启用 `weights_only=True`。
 
@@ -59,8 +59,8 @@ hf download SuNR1sE364/Shirabe-1 rhythm.pt planner.pt placement.pt --local-dir c
 请使用较新的 aa
 
 ```powershell
-shirabe-arcade --install ARCADE_PATH                # 安装或更新插件
-shirabe-arcade --weights ".\checkpoints\Shirabe-1"  # 启动推理进程
+shirabe-arcade --install ARCADE_PATH                  # 安装或更新插件
+shirabe-arcade --weights ".\checkpoints\Shirabe-1.1"  # 启动推理进程
 ```
 
 执行后可能需要重启 Arcade。
@@ -141,11 +141,12 @@ shirabe-generate input.wav -c 11.2 --allow-multifinger -o outputs/byd_demo
 | `--placement-seed` | 单独指定排键阶段的随机种子 | 同 `--seed` |
 | `--sustain-plan` | 复用已保存的 `sustain_plan.json` | 无 |
 | `--rhythm-density` | 采音密度缩放系数 | `1.0` |
+| `--fuse-onsets` / `--no-fuse-onsets` | 高相似小节 96-tick 网格采音融合 | 开启（复用 `--sustain-plan` 时自动关闭） |
 | `--allow-multifinger` | 允许最多 4 指同时操作 | 关闭（严格双手） |
 | `--clip-start-sec` / `--clip-bars` | 片段生成起始秒数与小节数 | 全曲 |
 | `--cache-dense-features` | 保存/读取密集音频特征缓存（`.npz`） | 无 |
 | `--device` / `--precision` | 推理设备与精度（`bf16` / `fp16` / `fp32`） | `auto` / `bf16` |
-| `--checkpoint` / `--planner-checkpoint` / `--rhythm-checkpoint` | 自定义各阶段权重路径 | `checkpoints/Shirabe-1/*.pt` |
+| `--checkpoint` / `--planner-checkpoint` / `--rhythm-checkpoint` | 自定义各阶段权重路径 | `checkpoints/Shirabe-1.1/*.pt` |
 
 完整参数说明可通过 `shirabe-generate --help` 查看。
 
@@ -173,7 +174,7 @@ shirabe-generate input.wav -c 11.2 --allow-multifinger -o outputs/byd_demo
   - `shirabe-cache-plans`：缓存规划器预测计划
   - `shirabe-train`：训练全曲排键模型
 
-模型结构配置位于 [src/shirabe/configs/Shirabe-1.yaml](src/shirabe/configs/Shirabe-1.yaml) 与 [src/shirabe/configs/Shirabe-1-planner.yaml](src/shirabe/configs/Shirabe-1-planner.yaml)，可通过复制配置文件并传入 `--config` 及各 CLI 参数自定义训练流程。
+模型结构配置位于 [src/shirabe/configs/Shirabe-1.1.yaml](src/shirabe/configs/Shirabe-1.1.yaml) 与 [src/shirabe/configs/Shirabe-1.1-planner.yaml](src/shirabe/configs/Shirabe-1.1-planner.yaml)（同时保留 `Shirabe-1.yaml` 与 `Shirabe-1-planner.yaml` 兼容旧版），可通过复制配置文件并传入 `--config` 及各 CLI 参数自定义训练流程。
 
 ## 致谢、测试与许可证
 
