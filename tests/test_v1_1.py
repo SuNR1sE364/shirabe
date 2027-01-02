@@ -1,4 +1,5 @@
 import copy
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -14,7 +15,7 @@ from shirabe.model import ShirabeModel, build_mirror_tok_lut
 from shirabe.rhythm_guided_decoding import RhythmGuidedWindowState, RhythmGuidanceConfig
 from shirabe.rhythm_plan import PlannedOnset, WindowRhythmPlan
 from test_rhythm_guided import _const_grid
-from test_v5_whole_song import _make_tiny_ws_inputs, _tiny_model_cfg
+from test_whole_song import _make_tiny_ws_inputs, _tiny_model_cfg
 
 
 def test_height_temperature_and_history():

@@ -45,16 +45,16 @@ def test_manifest_and_roundtrip(tmp_path, monkeypatch):
         build_dataset_index(manifest)
 
 
-def test_shirabe_1_defaults_and_missing_weights(tmp_path, monkeypatch):
+def test_shirabe_1_1_defaults_and_missing_weights(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "pulse.wav").touch()
     args = generate.parse_args(["pulse.wav"])
-    assert MODEL_NAME == "Shirabe-1"
+    assert MODEL_NAME == "Shirabe-1.1"
     assert args.config.is_file()
     assert args.checkpoint == CHECKPOINT_DIR / "placement.pt"
     assert args.planner_checkpoint == CHECKPOINT_DIR / "planner.pt"
     assert args.rhythm_checkpoint == CHECKPOINT_DIR / "rhythm.pt"
-    assert (args.planner_stop_bias, args.planner_hold_bias, args.place_temp) == (2.0, 0.25, 0.9)
+    assert (args.planner_stop_bias, args.planner_hold_bias, args.place_temp) == (0.0, 0.0, 0.0)
     with pytest.raises(FileNotFoundError, match="placement.pt"):
         generate.main(["pulse.wav"])
     assert not (tmp_path / "outputs").exists()

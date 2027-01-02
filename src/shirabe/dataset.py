@@ -1790,7 +1790,7 @@ def compute_causal_struct_labels(
     invalid_ticks: Sequence[tuple[int, int]] = (),
 ) -> list[int]:
     """Return one STRUCT token ID per bar using only past chart events."""
-    from .coherence_metrics import extract_chart_events
+    from ._chart_events import extract_chart_events
 
     n = len(bar_slices)
     if not vocab.has_struct_tokens or s_p4.shape != (n, n):
